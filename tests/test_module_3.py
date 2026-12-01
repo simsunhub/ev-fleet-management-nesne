@@ -1,0 +1,383 @@
+import unittest
+from datetime import date, datetime
+
+from app.modules.module_3 import exceptions
+from app.modules.module_3.base import TripBase, MAX_DISTANCE_KM
+from app.modules.module_3.exceptions import TripError, InvalidTripStatusError, InvalidIdentifierError
+from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError
+
+
+# Kilometre başına 0.2 kWh tüketen basit test seferi
+class FlatTrip(TripBase):
+    # Tüketimi mesafe çarpı 0.2 olarak hesaplar
+    def calculate_battery_consumption(self):
+        return self.distance_km * 0.2
+
+    # Sade bir özet metni üretir
+    def get_trip_summary(self):
+        return f"Flat {self.trip_id}: {self.distance_km} km"
+
+
+# FlatTrip tüketimini 1.5 katına çıkaran test seferi
+class HeavyTrip(FlatTrip):
+    # Üst sınıfın tüketimini 1.5 ile çarpar
+    def calculate_battery_consumption(self):
+        return super().calculate_battery_consumption() * 1.5
+
+    # Ağır sefere özgü özet metni üretir
+    def get_trip_summary(self):
+        return f"Heavy {self.trip_id}: {self.distance_km} km"
+
+
+# Soyut metotlardan yalnızca birini ezen eksik test sınıfı
+class OnlyConsumption(TripBase):
+    # Sabit tüketim döndürür
+    def calculate_battery_consumption(self):
+        return 1
+
+
+# Her test için sabit bir sefer sözlüğü üretir; istenen alanlar değiştirilebilir
+def make_data(**overrides):
+    data = dict(trip_id="T-1", vehicle_id="V-1", driver_name="Ali Veli", distance_km=120, trip_date="2026-12-01")
+    data.update(overrides)
+    return data
+
+
+# Verilen sınıftan (varsayılan FlatTrip) geçerli bir sefer üretir
+def make_trip(trip_class=FlatTrip, **overrides):
+    return trip_class(**make_data(**overrides))
+
+
+# Soyut sınıf sözleşmesinin (ABC) doğru çalıştığını test eder
+class AbstractContractTests(unittest.TestCase):
+    # Soyut taban sınıftan doğrudan nesne üretilememelidir
+    def test_base_cannot_be_instantiated(self):
+        with self.assertRaises(TypeError):
+            TripBase(**make_data())
+
+    # Soyut metotlardan birini ezmeyen alt sınıf da örneklenememelidir
+    def test_partial_subclass_cannot_be_instantiated(self):
+        with self.assertRaises(TypeError):
+            OnlyConsumption(**make_data())
+
+    # Taban sınıfta tam olarak iki soyut metot bulunmalıdır
+    def test_abstract_method_names(self):
+        self.assertEqual(TripBase.__abstractmethods__, {"calculate_battery_consumption", "get_trip_summary"})
+
+    # Bütün özel istisnalar TripError altında toplanmalıdır
+    def test_all_exceptions_derive_from_trip_error(self):
+        error_classes = [obj for obj in vars(exceptions).values() if isinstance(obj, type) and issubclass(obj, Exception)]
+        self.assertGreaterEqual(len(error_classes), 8)
+        for error_class in error_classes:
+            self.assertTrue(issubclass(error_class, TripError))
+
+
+# Sefer oluşturma ve alan doğrulama davranışlarını test eder
+class CreationAndValidationTests(unittest.TestCase):
+    # Verilen her geçersiz değerin beklenen hatayı fırlattığını doğrular
+    def assert_all_rejected(self, error, field, bad_values):
+        for value in bad_values:
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(error):
+                    make_trip(**{field: value})
+
+    # Geçerli veriyle sefer doğru alanlarla ve planned durumuyla oluşur
+    def test_valid_trip_has_expected_fields(self):
+        trip = make_trip()
+        self.assertEqual(trip.trip_id, "T-1")
+        self.assertEqual(trip.vehicle_id, "V-1")
+        self.assertEqual(trip.driver_name, "Ali Veli")
+        self.assertEqual(trip.distance_km, 120.0)
+        self.assertIsInstance(trip.distance_km, float)
+        self.assertEqual(trip.trip_date, date(2026, 12, 1))
+        self.assertEqual(trip.status, TripBase.STATUS_PLANNED)
+
+    # Metin alanlarındaki baş ve son boşluklar temizlenir
+    def test_text_fields_are_stripped(self):
+        trip = make_trip(trip_id=" T-9 ", vehicle_id=" V-9 ", driver_name="  Ayşe Kaya ")
+        self.assertEqual((trip.trip_id, trip.vehicle_id, trip.driver_name), ("T-9", "V-9", "Ayşe Kaya"))
+
+    # Numaralar pozitif tam sayı olarak da kabul edilir
+    def test_numeric_ids_are_accepted(self):
+        trip = make_trip(trip_id=7, vehicle_id=3)
+        self.assertEqual((trip.trip_id, trip.vehicle_id), (7, 3))
+
+    # Tarih date, datetime ve metin olarak verilebilir
+    def test_date_accepts_several_types(self):
+        for value in ("2026-12-01", date(2026, 12, 1), datetime(2026, 12, 1, 14, 30)):
+            with self.subTest(value=value):
+                self.assertEqual(make_trip(trip_date=value).trip_date, date(2026, 12, 1))
+
+    # Oluştururken verilen durum metni sadeleştirilir
+    def test_status_given_at_creation_is_normalized(self):
+        self.assertEqual(make_trip(status=" ACTIVE ").status, TripBase.STATUS_ACTIVE)
+
+    # Sefer numarası oluşturulduktan sonra değiştirilemez
+    def test_trip_id_is_read_only(self):
+        with self.assertRaises(AttributeError):
+            make_trip().trip_id = "T-2"
+
+    # Geçersiz sefer numaraları reddedilir
+    def test_invalid_trip_id(self):
+        self.assert_all_rejected(InvalidIdentifierError, "trip_id", ["", "   ", 0, -3, None, True, 1.5, []])
+
+    # Geçersiz araç numaraları reddedilir
+    def test_invalid_vehicle_id(self):
+        self.assert_all_rejected(InvalidIdentifierError, "vehicle_id", ["", "   ", 0, -3, None, True, 1.5, []])
+
+    # Geçersiz mesafeler reddedilir
+    def test_invalid_distance(self):
+        bad_values = [0, -5, "100", None, True, float("nan"), float("inf"), MAX_DISTANCE_KM + 1]
+        self.assert_all_rejected(InvalidDistanceError, "distance_km", bad_values)
+
+    # Üst sınırdaki mesafe kabul edilir
+    def test_distance_upper_limit_is_accepted(self):
+        self.assertEqual(make_trip(distance_km=MAX_DISTANCE_KM).distance_km, float(MAX_DISTANCE_KM))
+
+    # Geçersiz sürücü adları reddedilir
+    def test_invalid_driver_name(self):
+        self.assert_all_rejected(InvalidDriverError, "driver_name", ["", "   ", "A", None, 5])
+
+    # Geçersiz tarihler reddedilir
+    def test_invalid_date(self):
+        self.assert_all_rejected(InvalidTripDateError, "trip_date", ["2026-13-01", "01.12.2026", "", 20261201, None])
+
+    # Geçersiz durumlar oluşturma sırasında reddedilir
+    def test_invalid_status_at_creation(self):
+        self.assert_all_rejected(InvalidTripStatusError, "status", ["finished", "", None, 3])
+
+    # Setter'lar geçerli değeri kaydeder
+    def test_setters_store_valid_values(self):
+        trip = make_trip()
+        trip.distance_km = 50
+        trip.driver_name = " Mehmet Demir "
+        trip.trip_date = "2026-12-05"
+        self.assertEqual((trip.distance_km, trip.driver_name, trip.trip_date), (50.0, "Mehmet Demir", date(2026, 12, 5)))
+
+    # Hatalı değer atanınca eski değer korunur
+    def test_failed_setter_keeps_old_value(self):
+        trip = make_trip()
+        with self.assertRaises(InvalidDistanceError):
+            trip.distance_km = -1
+        with self.assertRaises(InvalidDriverError):
+            trip.driver_name = ""
+        with self.assertRaises(InvalidTripDateError):
+            trip.trip_date = "yarın"
+        self.assertEqual((trip.distance_km, trip.driver_name, trip.trip_date), (120.0, "Ali Veli", date(2026, 12, 1)))
+
+
+# Durum geçişi kurallarını test eder
+class StatusTransitionTests(unittest.TestCase):
+    # planned -> active -> completed yolu çalışır
+    def test_full_happy_path(self):
+        trip = make_trip()
+        trip.start()
+        self.assertEqual(trip.status, TripBase.STATUS_ACTIVE)
+        trip.complete()
+        self.assertEqual(trip.status, TripBase.STATUS_COMPLETED)
+
+    # Sefer hem planned hem active durumdayken iptal edilebilir
+    def test_cancel_from_planned_and_active(self):
+        for start_first in (False, True):
+            with self.subTest(start_first=start_first):
+                trip = make_trip()
+                if start_first:
+                    trip.start()
+                trip.cancel()
+                self.assertEqual(trip.status, TripBase.STATUS_CANCELLED)
+
+    # İptal edilmiş sefer yeniden başlatılamaz
+    def test_cancelled_trip_cannot_restart(self):
+        trip = make_trip()
+        trip.cancel()
+        with self.assertRaises(InvalidTripStatusError):
+            trip.start()
+        self.assertEqual(trip.status, TripBase.STATUS_CANCELLED)
+
+    # Biten seferlerde hiçbir işlem yapılamaz
+    def test_finished_trips_reject_all_actions(self):
+        for status in (TripBase.STATUS_COMPLETED, TripBase.STATUS_CANCELLED):
+            for action in ("start", "complete", "cancel"):
+                with self.subTest(status=status, action=action):
+                    trip = make_trip(status=status)
+                    with self.assertRaises(InvalidTripStatusError):
+                        getattr(trip, action)()
+                    self.assertEqual(trip.status, status)
+
+    # Başlamamış sefer doğrudan tamamlanamaz
+    def test_planned_trip_cannot_complete(self):
+        with self.assertRaises(InvalidTripStatusError):
+            make_trip().complete()
+
+    # Aktif sefer ikinci kez başlatılamaz
+    def test_active_trip_cannot_start_again(self):
+        trip = make_trip(status=TripBase.STATUS_ACTIVE)
+        with self.assertRaises(InvalidTripStatusError):
+            trip.start()
+
+    # Status setter bilinmeyen durumu reddeder ve durumu korur
+    def test_status_setter_rejects_unknown_value(self):
+        trip = make_trip()
+        for value in ("finished", "", None, 3):
+            with self.subTest(value=value):
+                with self.assertRaises(InvalidTripStatusError):
+                    trip.status = value
+        self.assertEqual(trip.status, TripBase.STATUS_PLANNED)
+
+    # Status setter büyük harf ve boşlukları düzeltir
+    def test_status_setter_normalizes_text(self):
+        trip = make_trip()
+        trip.status = " ACTIVE "
+        self.assertEqual(trip.status, TripBase.STATUS_ACTIVE)
+
+    # is_finished yalnızca completed ve cancelled için True döner
+    def test_is_finished(self):
+        expected = {"planned": False, "active": False, "completed": True, "cancelled": True}
+        for status, finished in expected.items():
+            with self.subTest(status=status):
+                self.assertEqual(make_trip(status=status).is_finished(), finished)
+
+    # can_transition_to izinli ve yasak geçişleri ayırt eder
+    def test_can_transition_to(self):
+        trip = make_trip()
+        self.assertTrue(trip.can_transition_to("active"))
+        self.assertTrue(trip.can_transition_to("cancelled"))
+        self.assertFalse(trip.can_transition_to("completed"))
+        self.assertFalse(trip.can_transition_to("planned"))
+
+    # can_transition_to bilinmeyen durumda hata fırlatır
+    def test_can_transition_to_rejects_unknown_status(self):
+        with self.assertRaises(InvalidTripStatusError):
+            make_trip().can_transition_to("flying")
+
+    # Araç yalnızca planned durumundayken değiştirilebilir
+    def test_vehicle_change_only_when_planned(self):
+        trip = make_trip()
+        trip.vehicle_id = "V-2"
+        self.assertEqual(trip.vehicle_id, "V-2")
+        trip.start()
+        with self.assertRaises(InvalidTripStatusError):
+            trip.vehicle_id = "V-3"
+        self.assertEqual(trip.vehicle_id, "V-2")
+
+
+# Sınıf ve statik metotların davranışını test eder
+class ClassAndStaticMethodTests(unittest.TestCase):
+    # Geçerli durumlar tanımlı sırayla döner
+    def test_get_valid_statuses(self):
+        self.assertEqual(TripBase.get_valid_statuses(), ("planned", "active", "completed", "cancelled"))
+
+    # Her durumun izinli geçişleri doğru döner
+    def test_get_allowed_transitions(self):
+        self.assertEqual(TripBase.get_allowed_transitions("planned"), ("active", "cancelled"))
+        self.assertEqual(TripBase.get_allowed_transitions("active"), ("completed", "cancelled"))
+        self.assertEqual(TripBase.get_allowed_transitions("completed"), ())
+        self.assertEqual(TripBase.get_allowed_transitions("cancelled"), ())
+
+    # Bilinmeyen durum için izinli geçiş sorulamaz
+    def test_get_allowed_transitions_rejects_unknown(self):
+        with self.assertRaises(InvalidTripStatusError):
+            TripBase.get_allowed_transitions("flying")
+
+    # validate_status metni sadeleştirir
+    def test_validate_status_normalizes(self):
+        self.assertEqual(HeavyTrip.validate_status("  Completed "), "completed")
+
+    # from_dict çağrıldığı alt sınıftan nesne üretir
+    def test_from_dict_builds_calling_subclass(self):
+        trip = HeavyTrip.from_dict(make_data())
+        self.assertIsInstance(trip, HeavyTrip)
+        self.assertEqual(trip.driver_name, "Ali Veli")
+
+    # from_dict eksik alanları adıyla bildirir
+    def test_from_dict_reports_missing_fields(self):
+        data = {key: value for key, value in make_data().items() if key not in ("vehicle_id", "distance_km")}
+        with self.assertRaises(TripError) as context:
+            FlatTrip.from_dict(data)
+        self.assertIn("vehicle_id", str(context.exception))
+        self.assertIn("distance_km", str(context.exception))
+
+    # from_dict sözlük olmayan veriyi ve bilinmeyen alanı reddeder
+    def test_from_dict_rejects_bad_input(self):
+        for bad in (None, [], "T-1", make_data(color="red")):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    FlatTrip.from_dict(bad)
+
+    # Soyut taban sınıftan from_dict ile nesne üretilemez
+    def test_from_dict_on_abstract_base_fails(self):
+        with self.assertRaises(TripError):
+            TripBase.from_dict(make_data())
+
+    # to_dict bütün alanları ve durumu içerir
+    def test_to_dict_contains_all_fields(self):
+        self.assertEqual(make_trip().to_dict(), make_data(distance_km=120.0, status="planned"))
+
+    # to_dict sonucu from_dict ile aynı sefere geri çevrilebilir
+    def test_to_dict_round_trip(self):
+        trip = make_trip(HeavyTrip, status="active")
+        restored = HeavyTrip.from_dict(trip.to_dict())
+        self.assertEqual(restored.to_dict(), trip.to_dict())
+
+    # parse_date örnek olmadan sınıf üzerinden çağrılabilir ve hatalı metni reddeder
+    def test_parse_date(self):
+        self.assertEqual(TripBase.parse_date(" 2026-12-10 "), date(2026, 12, 10))
+        for bad in ("2026-02-30", "10/12/2026", 5, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidTripDateError):
+                    TripBase.parse_date(bad)
+
+    # validate_distance sayıyı ondalıklı döndürür ve sınırları uygular
+    def test_validate_distance(self):
+        self.assertEqual(TripBase.validate_distance(10), 10.0)
+        self.assertIsInstance(TripBase.validate_distance(10), float)
+        for bad in (0, -1, "5", MAX_DISTANCE_KM + 0.5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidDistanceError):
+                    TripBase.validate_distance(bad)
+
+    # validate_identifier geçerli numaraları döndürür, geçersizleri reddeder
+    def test_validate_identifier(self):
+        self.assertEqual(TripBase.validate_identifier(" A1 ", "trip_id"), "A1")
+        self.assertEqual(TripBase.validate_identifier(4, "trip_id"), 4)
+        for bad in ("", 0, True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidIdentifierError):
+                    TripBase.validate_identifier(bad, "trip_id")
+
+    # consumption_to_percent yüzdeyi hesaplar ve hatalı girişleri reddeder
+    def test_consumption_to_percent(self):
+        self.assertEqual(TripBase.consumption_to_percent(24, 60), 40.0)
+        self.assertEqual(TripBase.consumption_to_percent(0, 60), 0.0)
+        for consumption, capacity in ((-1, 60), (10, 0), (10, -5), ("10", 60), (10, None)):
+            with self.subTest(consumption=consumption, capacity=capacity):
+                with self.assertRaises(TripError):
+                    TripBase.consumption_to_percent(consumption, capacity)
+
+
+# Aynı çağrının alt sınıfa göre farklı sonuç verdiğini (çok biçimlilik) test eder
+class PolymorphismTests(unittest.TestCase):
+    # Aynı metot çağrısı alt sınıfa göre farklı tüketim verir
+    def test_consumption_differs_by_subclass(self):
+        trips = [make_trip(FlatTrip, distance_km=100), make_trip(HeavyTrip, distance_km=100)]
+        results = [trip.calculate_battery_consumption() for trip in trips]
+        self.assertAlmostEqual(results[0], 20.0)
+        self.assertAlmostEqual(results[1], 30.0)
+
+    # Taban sınıftaki yüzde hesabı alt sınıfın ezdiği tüketimi kullanır
+    def test_percent_uses_overridden_consumption(self):
+        self.assertAlmostEqual(make_trip(FlatTrip, distance_km=100).calculate_battery_percent(60), 33.33)
+        self.assertAlmostEqual(make_trip(HeavyTrip, distance_km=100).calculate_battery_percent(60), 50.0)
+
+    # str() her alt sınıfın kendi özetini verir
+    def test_str_uses_subclass_summary(self):
+        self.assertEqual(str(make_trip(FlatTrip)), "Flat T-1: 120.0 km")
+        self.assertEqual(str(make_trip(HeavyTrip)), "Heavy T-1: 120.0 km")
+
+    # repr sınıf adını ve durumu içerir
+    def test_repr_contains_class_name_and_status(self):
+        self.assertEqual(repr(make_trip(HeavyTrip)), "HeavyTrip(trip_id='T-1', status='planned')")
+
+
+if __name__ == "__main__":
+    unittest.main()
