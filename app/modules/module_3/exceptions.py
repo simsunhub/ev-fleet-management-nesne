@@ -1,31 +1,38 @@
-
-# Sefer modülüne ait özel hata sınıflarını tanımlar.
-
+# Modül 3'teki tüm hataların ortak üst sınıfı
 class TripError(Exception):
-    """Sefer modülünün temel hata sınıfı."""
     pass
 
 
+# Geçersiz sefer durumu veya izin verilmeyen durum geçişi hatası
 class InvalidTripStatusError(TripError):
-    """Geçersiz sefer durumlarında kullanılır."""
     pass
 
 
-class InvalidTripDataError(TripError):
-    """Geçersiz sefer bilgilerinde kullanılır."""
+# Geçersiz mesafe değeri hatası
+class InvalidDistanceError(TripError):
     pass
 
 
+# Geçersiz sürücü adı hatası
+class InvalidDriverError(TripError):
+    pass
+
+
+# Geçersiz tarih değeri hatası
+class InvalidTripDateError(TripError):
+    pass
+
+
+# Geçersiz sefer veya araç numarası hatası
+class InvalidIdentifierError(TripError):
+    pass
+
+
+# İstenen sefer kaydı bulunamadığında fırlatılan hata
 class TripNotFoundError(TripError):
-    """Aranan sefer bulunamadığında kullanılır."""
     pass
 
 
-class TripAlreadyExistsError(TripError):
-    """Aynı ID ile sefer eklenmeye çalışıldığında kullanılır."""
-    pass
-
-
-class TripOperationError(TripError):
-    """İzin verilmeyen sefer işlemlerinde kullanılır."""
+# Aynı numaralı sefer ikinci kez eklenmeye çalışıldığında fırlatılan hata
+class DuplicateTripError(TripError):
     pass
