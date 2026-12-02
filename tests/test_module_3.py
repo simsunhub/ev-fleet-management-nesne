@@ -4,7 +4,8 @@ from datetime import date, datetime
 from app.modules.module_3 import exceptions
 from app.modules.module_3.base import TripBase, MAX_DISTANCE_KM
 from app.modules.module_3.exceptions import TripError, InvalidTripStatusError, InvalidIdentifierError
-from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError
+from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError, InvalidCountError
+from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, MAX_DELIVERIES, MAX_PASSENGERS
 
 
 # Kilometre başına 0.2 kWh tüketen basit test seferi
@@ -377,6 +378,267 @@ class PolymorphismTests(unittest.TestCase):
     # repr sınıf adını ve durumu içerir
     def test_repr_contains_class_name_and_status(self):
         self.assertEqual(repr(make_trip(HeavyTrip)), "HeavyTrip(trip_id='T-1', status='planned')")
+
+
+# Teslimat seferi için geçerli veri üretir; istenen alanlar değiştirilebilir
+def delivery_data(**overrides):
+    return {**make_data(), "delivery_count": 10, **overrides}
+
+
+# Yolcu seferi için geçerli veri üretir; istenen alanlar değiştirilebilir
+def passenger_data(**overrides):
+    return {**make_data(), "passenger_count": 20, **overrides}
+
+
+# Aynı mesafeli (100 km) bir teslimat ve bir yolcu seferi içeren karışık liste üretir
+def mixed_trips():
+    delivery = DeliveryTrip(**delivery_data(distance_km=100, delivery_count=5))
+    passenger = PassengerTrip(**passenger_data(distance_km=100, passenger_count=10))
+    return [delivery, passenger]
+
+
+# Gün 2'de tabana eklenen yardımcı metotları test eder
+class BaseHelperTests(unittest.TestCase):
+    # validate_count sınırları uygular ve değeri döndürür
+    def test_validate_count(self):
+        self.assertEqual(TripBase.validate_count(1, "adet", 5), 1)
+        self.assertEqual(TripBase.validate_count(5, "adet", 5), 5)
+        for bad in (0, 6, -2, 2.0, "3", None, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidCountError):
+                    TripBase.validate_count(bad, "adet", 5)
+
+    # ensure_editable yalnızca biten seferlerde hata fırlatır
+    def test_ensure_editable(self):
+        for status, editable in (("planned", True), ("active", True), ("completed", False), ("cancelled", False)):
+            with self.subTest(status=status):
+                trip = make_trip(status=status)
+                if editable:
+                    trip.ensure_editable()
+                else:
+                    with self.assertRaises(InvalidTripStatusError):
+                        trip.ensure_editable()
+
+    # describe_common ortak alanları tek satırda birleştirir
+    def test_describe_common(self):
+        self.assertEqual(make_trip().describe_common(), "T-1 | Ali Veli | V-1 | 120.0 km | planned")
+
+
+# DeliveryTrip sınıfının davranışlarını test eder
+class DeliveryTripTests(unittest.TestCase):
+    # Teslimat seferi ortak alanları ve teslimat sayısını doğru saklar
+    def test_creation(self):
+        trip = DeliveryTrip(**delivery_data())
+        self.assertIsInstance(trip, TripBase)
+        self.assertEqual((trip.delivery_count, trip.status, trip.driver_name), (10, TripBase.STATUS_PLANNED, "Ali Veli"))
+
+    # Tüketim mesafe ve teslimat sayısına göre hesaplanır
+    def test_consumption_formula(self):
+        trip = DeliveryTrip(**delivery_data(distance_km=100, delivery_count=5))
+        self.assertEqual(trip.calculate_battery_consumption(), 25.75)
+
+    # Teslimat sayısı arttıkça tüketim artar
+    def test_more_deliveries_consume_more(self):
+        few = DeliveryTrip(**delivery_data(delivery_count=2))
+        many = DeliveryTrip(**delivery_data(delivery_count=40))
+        self.assertGreater(many.calculate_battery_consumption(), few.calculate_battery_consumption())
+
+    # Özet seferin türünü, ortak alanları ve teslimat sayısını içerir
+    def test_summary(self):
+        summary = DeliveryTrip(**delivery_data()).get_trip_summary()
+        for part in ("Teslimat seferi", "T-1", "Ali Veli", "V-1", "10 teslimat", "kWh"):
+            self.assertIn(part, summary)
+
+    # Teslimat başına ortalama kilometre hesaplanır
+    def test_average_km_per_delivery(self):
+        self.assertEqual(DeliveryTrip(**delivery_data(distance_km=120, delivery_count=8)).average_km_per_delivery(), 15.0)
+
+    # Geçersiz teslimat sayıları reddedilir
+    def test_invalid_delivery_count(self):
+        for bad in (0, -1, 1.5, "5", None, True, MAX_DELIVERIES + 1):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidCountError):
+                    DeliveryTrip(**delivery_data(delivery_count=bad))
+
+    # Teslimat sayısı üst sınırda kabul edilir
+    def test_delivery_count_upper_limit(self):
+        self.assertEqual(DeliveryTrip(**delivery_data(delivery_count=MAX_DELIVERIES)).delivery_count, MAX_DELIVERIES)
+
+    # Setter geçerli değeri kaydeder, hatalı değerde eskisini korur
+    def test_setter_validates(self):
+        trip = DeliveryTrip(**delivery_data())
+        trip.delivery_count = 3
+        self.assertEqual(trip.delivery_count, 3)
+        with self.assertRaises(InvalidCountError):
+            trip.delivery_count = 0
+        self.assertEqual(trip.delivery_count, 3)
+
+    # Biten seferin teslimat sayısı değiştirilemez
+    def test_setter_blocked_when_finished(self):
+        for status in (TripBase.STATUS_COMPLETED, TripBase.STATUS_CANCELLED):
+            with self.subTest(status=status):
+                trip = DeliveryTrip(**delivery_data(status=status))
+                with self.assertRaises(InvalidTripStatusError):
+                    trip.delivery_count = 3
+                self.assertEqual(trip.delivery_count, 10)
+
+    # Miras alınan durum geçişi teslimat seferinde de çalışır
+    def test_inherited_status_flow(self):
+        trip = DeliveryTrip(**delivery_data())
+        trip.start()
+        trip.complete()
+        self.assertEqual(trip.status, TripBase.STATUS_COMPLETED)
+
+    # to_dict teslimat sayısını içerir ve from_dict ile geri çevrilir
+    def test_dict_round_trip(self):
+        data = DeliveryTrip(**delivery_data(status="active")).to_dict()
+        self.assertEqual(data["delivery_count"], 10)
+        self.assertEqual(DeliveryTrip.from_dict(data).to_dict(), data)
+
+    # from_dict teslimat sayısı eksikse hata verir
+    def test_from_dict_requires_delivery_count(self):
+        with self.assertRaises(TripError) as context:
+            DeliveryTrip.from_dict(make_data())
+        self.assertIn("delivery_count", str(context.exception))
+
+
+# PassengerTrip sınıfının davranışlarını test eder
+class PassengerTripTests(unittest.TestCase):
+    # Yolcu seferi ortak alanları ve yolcu sayısını doğru saklar
+    def test_creation(self):
+        trip = PassengerTrip(**passenger_data())
+        self.assertIsInstance(trip, TripBase)
+        self.assertEqual((trip.passenger_count, trip.status, trip.driver_name), (20, TripBase.STATUS_PLANNED, "Ali Veli"))
+
+    # Tüketim mesafe ve yolcu yüküne göre hesaplanır
+    def test_consumption_formula(self):
+        trip = PassengerTrip(**passenger_data(distance_km=100, passenger_count=10))
+        self.assertEqual(trip.calculate_battery_consumption(), 19.8)
+
+    # Yolcu sayısı arttıkça tüketim artar
+    def test_more_passengers_consume_more(self):
+        few = PassengerTrip(**passenger_data(passenger_count=2))
+        many = PassengerTrip(**passenger_data(passenger_count=50))
+        self.assertGreater(many.calculate_battery_consumption(), few.calculate_battery_consumption())
+
+    # Özet seferin türünü, ortak alanları ve yolcu sayısını içerir
+    def test_summary(self):
+        summary = PassengerTrip(**passenger_data()).get_trip_summary()
+        for part in ("Yolcu seferi", "T-1", "Ali Veli", "V-1", "20 yolcu", "kWh"):
+            self.assertIn(part, summary)
+
+    # Yolcu başına tüketim hesaplanır
+    def test_consumption_per_passenger(self):
+        trip = PassengerTrip(**passenger_data(distance_km=100, passenger_count=10))
+        self.assertEqual(trip.consumption_per_passenger(), 1.98)
+
+    # Geçersiz yolcu sayıları reddedilir
+    def test_invalid_passenger_count(self):
+        for bad in (0, -1, 2.5, "5", None, True, MAX_PASSENGERS + 1):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidCountError):
+                    PassengerTrip(**passenger_data(passenger_count=bad))
+
+    # Yolcu sayısı üst sınırda kabul edilir
+    def test_passenger_count_upper_limit(self):
+        self.assertEqual(PassengerTrip(**passenger_data(passenger_count=MAX_PASSENGERS)).passenger_count, MAX_PASSENGERS)
+
+    # Setter geçerli değeri kaydeder, hatalı değerde eskisini korur
+    def test_setter_validates(self):
+        trip = PassengerTrip(**passenger_data())
+        trip.passenger_count = 5
+        self.assertEqual(trip.passenger_count, 5)
+        with self.assertRaises(InvalidCountError):
+            trip.passenger_count = MAX_PASSENGERS + 1
+        self.assertEqual(trip.passenger_count, 5)
+
+    # Biten seferin yolcu sayısı değiştirilemez
+    def test_setter_blocked_when_finished(self):
+        for status in (TripBase.STATUS_COMPLETED, TripBase.STATUS_CANCELLED):
+            with self.subTest(status=status):
+                trip = PassengerTrip(**passenger_data(status=status))
+                with self.assertRaises(InvalidTripStatusError):
+                    trip.passenger_count = 5
+                self.assertEqual(trip.passenger_count, 20)
+
+    # İptal edilmiş yolcu seferi yeniden başlatılamaz
+    def test_cancelled_trip_cannot_restart(self):
+        trip = PassengerTrip(**passenger_data())
+        trip.cancel()
+        with self.assertRaises(InvalidTripStatusError):
+            trip.start()
+
+    # to_dict yolcu sayısını içerir ve from_dict ile geri çevrilir
+    def test_dict_round_trip(self):
+        data = PassengerTrip(**passenger_data(status="active")).to_dict()
+        self.assertEqual(data["passenger_count"], 20)
+        self.assertEqual(PassengerTrip.from_dict(data).to_dict(), data)
+
+    # from_dict yolcu sayısı eksikse hata verir
+    def test_from_dict_requires_passenger_count(self):
+        with self.assertRaises(TripError) as context:
+            PassengerTrip.from_dict(make_data())
+        self.assertIn("passenger_count", str(context.exception))
+
+
+# Teslimat tüketimini %20 artıran, testte yazılan yeni sefer türü
+class NightDelivery(DeliveryTrip):
+    # Üst sınıfın tüketimini 1.2 ile çarpar
+    def calculate_battery_consumption(self):
+        return round(super().calculate_battery_consumption() * 1.2, 2)
+
+
+# Yalnızca km başına tüketim katsayısını değiştiren, testte yazılan yeni sefer türü
+class EfficientDelivery(DeliveryTrip):
+    KWH_PER_KM = 0.2
+
+
+# Gerçek alt sınıflar üzerinde çok biçimliliği test eder
+class ImplementationPolymorphismTests(unittest.TestCase):
+    # Aynı metot çağrısı türe göre farklı tüketim verir
+    def test_same_call_different_consumption(self):
+        self.assertEqual([trip.calculate_battery_consumption() for trip in mixed_trips()], [25.75, 19.8])
+
+    # Aynı çağrı türe göre farklı özet metni verir
+    def test_same_call_different_summary(self):
+        summaries = [trip.get_trip_summary() for trip in mixed_trips()]
+        self.assertTrue(summaries[0].startswith("Teslimat seferi"))
+        self.assertTrue(summaries[1].startswith("Yolcu seferi"))
+
+    # Taban sınıftaki yüzde hesabı her türün kendi tüketimini kullanır
+    def test_percent_uses_each_subclass_consumption(self):
+        self.assertEqual([trip.calculate_battery_percent(60) for trip in mixed_trips()], [42.92, 33.0])
+
+    # Karışık listedeki toplam tüketim tek döngüyle hesaplanır
+    def test_total_consumption_over_mixed_list(self):
+        self.assertAlmostEqual(sum(trip.calculate_battery_consumption() for trip in mixed_trips()), 45.55, places=2)
+
+    # str() ve to_dict her türe özgü bilgiyi taşır
+    def test_str_and_dict_are_type_specific(self):
+        delivery, passenger = mixed_trips()
+        self.assertEqual(str(delivery), delivery.get_trip_summary())
+        self.assertIn("delivery_count", delivery.to_dict())
+        self.assertIn("passenger_count", passenger.to_dict())
+        self.assertNotIn("passenger_count", delivery.to_dict())
+
+    # Yeni yazılan alt sınıf tüketimi ezer, özet ve yüzde bunu otomatik kullanır
+    def test_new_subclass_override_is_used_by_inherited_methods(self):
+        trip = NightDelivery(**delivery_data(distance_km=100, delivery_count=5))
+        self.assertEqual(trip.calculate_battery_consumption(), 30.9)
+        self.assertIn("30.9 kWh", trip.get_trip_summary())
+        self.assertEqual(trip.calculate_battery_percent(60), 51.5)
+
+    # Alt sınıf yalnızca sınıf sabitini değiştirerek hesabı değiştirebilir
+    def test_class_constant_override(self):
+        trip = EfficientDelivery(**delivery_data(distance_km=100, delivery_count=5))
+        self.assertEqual(trip.calculate_battery_consumption(), 20.75)
+
+    # from_dict çağrıldığı yeni alt sınıfın nesnesini üretir
+    def test_from_dict_returns_new_subclass(self):
+        trip = NightDelivery.from_dict(delivery_data())
+        self.assertIsInstance(trip, NightDelivery)
+        self.assertIsInstance(trip, DeliveryTrip)
+        self.assertIsInstance(trip, TripBase)
 
 
 if __name__ == "__main__":

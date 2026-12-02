@@ -28,6 +28,11 @@ class InvalidIdentifierError(TripError):
     pass
 
 
+# Geçersiz adet (teslimat veya yolcu sayısı) hatası
+class InvalidCountError(TripError):
+    pass
+
+
 # İstenen sefer kaydı bulunamadığında fırlatılan hata
 class TripNotFoundError(TripError):
     pass

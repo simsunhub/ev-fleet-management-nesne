@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 from datetime import date, datetime
 
 from app.modules.module_3.exceptions import TripError, InvalidTripStatusError, InvalidIdentifierError
-from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError
+from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError, InvalidCountError
 
 MAX_DISTANCE_KM = 1500
 
@@ -132,6 +132,15 @@ class TripBase(ABC):
     def is_finished(self):
         return self._status in (self.STATUS_COMPLETED, self.STATUS_CANCELLED)
 
+    # Biten seferde değişiklik yapılmasını engeller
+    def ensure_editable(self):
+        if self.is_finished():
+            raise InvalidTripStatusError(f"'{self._status}' durumundaki sefer değiştirilemez")
+
+    # Tüm sefer türlerinde ortak olan özet parçasını üretir
+    def describe_common(self):
+        return f"{self._trip_id} | {self._driver_name} | {self._vehicle_id} | {self._distance_km} km | {self._status}"
+
     # Seferi sözlüğe çevirir (tarih metin olarak yazılır)
     def to_dict(self):
         data = {name: getattr(self, name) for name in self.REQUIRED_FIELDS}
@@ -222,3 +231,12 @@ class TripBase(ABC):
         if not _is_number(battery_capacity_kwh) or battery_capacity_kwh <= 0:
             raise TripError("Batarya kapasitesi pozitif bir sayı olmalıdır")
         return round(consumption_kwh / battery_capacity_kwh * 100, 2)
+
+    # Adedin 1 ile verilen üst sınır arasında bir tam sayı olduğunu doğrular
+    @staticmethod
+    def validate_count(value, field_name, maximum):
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise InvalidCountError(f"{field_name} tam sayı olmalıdır")
+        if not 1 <= value <= maximum:
+            raise InvalidCountError(f"{field_name} 1 ile {maximum} arasında olmalıdır")
+        return value
