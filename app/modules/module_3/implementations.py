@@ -1,4 +1,5 @@
 from app.modules.module_3.base import TripBase
+from app.modules.module_3.exceptions import InvalidServiceAreaError
 
 MAX_DELIVERIES = 500
 MAX_PASSENGERS = 60
@@ -73,3 +74,45 @@ class PassengerTrip(TripBase):
     # Yolcu başına düşen enerji tüketimini kWh olarak döndürür
     def consumption_per_passenger(self):
         return round(self.calculate_battery_consumption() / self._passenger_count, 2)
+
+
+# Bakım ve destek gibi hizmet seferi; hizmet bölgesi ve sabit ekipman enerjisi içerir
+class ServiceTrip(TripBase):
+    KWH_PER_KM = 0.22
+    EQUIPMENT_KWH = 1.5
+    REQUIRED_FIELDS = TripBase.REQUIRED_FIELDS + ("service_area",)
+
+    # Hizmet seferini ortak alanlar ve hizmet bölgesiyle oluşturur
+    def __init__(self, trip_id, vehicle_id, driver_name, distance_km, trip_date, service_area, status=TripBase.STATUS_PLANNED):
+        super().__init__(trip_id, vehicle_id, driver_name, distance_km, trip_date, status)
+        self._service_area = self.validate_area(service_area)
+
+    # Seferin hizmet verdiği bölgeyi döndürür
+    @property
+    def service_area(self):
+        return self._service_area
+
+    # Hizmet bölgesini doğrular; biten seferde değişikliğe izin vermez
+    @service_area.setter
+    def service_area(self, value):
+        self.ensure_editable()
+        self._service_area = self.validate_area(value)
+
+    # Tüketim: mesafe x km başına kWh + sabit ekipman enerjisi
+    def calculate_battery_consumption(self):
+        return round(self.distance_km * self.KWH_PER_KM + self.EQUIPMENT_KWH, 2)
+
+    # Hizmet seferinin tek satırlık özetini üretir
+    def get_trip_summary(self):
+        return f"Hizmet seferi | {self.describe_common()} | bölge: {self._service_area} | {self.calculate_battery_consumption()} kWh"
+
+    # Seferin verilen bölgeye hizmet verip vermediğini büyük/küçük harf gözetmeden söyler
+    def serves_area(self, area):
+        return isinstance(area, str) and self._service_area.casefold() == area.strip().casefold()
+
+    # Hizmet bölgesi adının en az 2 karakterli bir metin olduğunu doğrular
+    @staticmethod
+    def validate_area(value):
+        if not isinstance(value, str) or len(value.strip()) < 2:
+            raise InvalidServiceAreaError("Hizmet bölgesi en az 2 karakterli bir metin olmalıdır")
+        return value.strip()

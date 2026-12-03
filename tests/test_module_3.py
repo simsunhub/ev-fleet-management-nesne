@@ -5,7 +5,9 @@ from app.modules.module_3 import exceptions
 from app.modules.module_3.base import TripBase, MAX_DISTANCE_KM
 from app.modules.module_3.exceptions import TripError, InvalidTripStatusError, InvalidIdentifierError
 from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError, InvalidCountError
-from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, MAX_DELIVERIES, MAX_PASSENGERS
+from app.modules.module_3.exceptions import InvalidServiceAreaError, DuplicateTripError, TripNotFoundError
+from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, ServiceTrip, MAX_DELIVERIES, MAX_PASSENGERS
+from app.modules.module_3.repository import TripRepository
 
 
 # Kilometre başına 0.2 kWh tüketen basit test seferi
@@ -639,6 +641,213 @@ class ImplementationPolymorphismTests(unittest.TestCase):
         self.assertIsInstance(trip, NightDelivery)
         self.assertIsInstance(trip, DeliveryTrip)
         self.assertIsInstance(trip, TripBase)
+
+
+# Hizmet seferi için geçerli veri üretir; istenen alanlar değiştirilebilir
+def service_data(**overrides):
+    return {**make_data(), "service_area": "Merkez", **overrides}
+
+
+# Üç türden birer sefer üretir; farklı araç ve tarih verir (T-1: V-1, T-2: V-1, T-3: V-2)
+def repo_trips():
+    delivery = DeliveryTrip(**delivery_data(trip_id="T-1", vehicle_id="V-1", trip_date="2026-12-01", distance_km=100, delivery_count=5))
+    passenger = PassengerTrip(**passenger_data(trip_id="T-2", vehicle_id="V-1", trip_date="2026-12-05", distance_km=100, passenger_count=10))
+    service = ServiceTrip(**service_data(trip_id="T-3", vehicle_id="V-2", trip_date="2026-12-10", distance_km=100))
+    return [delivery, passenger, service]
+
+
+# Üç sefer eklenmiş bir depo üretir
+def filled_repository():
+    repository = TripRepository()
+    for trip in repo_trips():
+        repository.add(trip)
+    return repository
+
+
+# Depodan dönen seferlerin numaralarını liste olarak verir
+def ids_of(trips):
+    return [trip.trip_id for trip in trips]
+
+
+# ServiceTrip sınıfının davranışlarını test eder
+class ServiceTripTests(unittest.TestCase):
+    # Hizmet seferi ortak alanları ve hizmet bölgesini doğru saklar
+    def test_creation(self):
+        trip = ServiceTrip(**service_data())
+        self.assertIsInstance(trip, TripBase)
+        self.assertEqual((trip.service_area, trip.status, trip.driver_name), ("Merkez", TripBase.STATUS_PLANNED, "Ali Veli"))
+
+    # Tüketim mesafe ve sabit ekipman enerjisine göre hesaplanır
+    def test_consumption_formula(self):
+        self.assertEqual(ServiceTrip(**service_data(distance_km=100)).calculate_battery_consumption(), 23.5)
+
+    # Çok kısa seferde bile ekipman enerjisi tüketime eklenir
+    def test_equipment_energy_always_added(self):
+        self.assertGreater(ServiceTrip(**service_data(distance_km=1)).calculate_battery_consumption(), ServiceTrip.EQUIPMENT_KWH)
+
+    # Özet seferin türünü ve bölgesini içerir
+    def test_summary(self):
+        summary = ServiceTrip(**service_data()).get_trip_summary()
+        for part in ("Hizmet seferi", "T-1", "Ali Veli", "bölge: Merkez", "kWh"):
+            self.assertIn(part, summary)
+
+    # Bölge adındaki boşluklar temizlenir
+    def test_area_is_stripped(self):
+        self.assertEqual(ServiceTrip(**service_data(service_area="  Çorum Merkez ")).service_area, "Çorum Merkez")
+
+    # Geçersiz bölge adları reddedilir
+    def test_invalid_area(self):
+        for bad in ("", "   ", "A", None, 5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidServiceAreaError):
+                    ServiceTrip(**service_data(service_area=bad))
+
+    # Setter geçerli değeri kaydeder, hatalı değerde eskisini korur
+    def test_setter_validates(self):
+        trip = ServiceTrip(**service_data())
+        trip.service_area = "Sanayi"
+        self.assertEqual(trip.service_area, "Sanayi")
+        with self.assertRaises(InvalidServiceAreaError):
+            trip.service_area = ""
+        self.assertEqual(trip.service_area, "Sanayi")
+
+    # Biten seferin bölgesi değiştirilemez
+    def test_setter_blocked_when_finished(self):
+        for status in (TripBase.STATUS_COMPLETED, TripBase.STATUS_CANCELLED):
+            with self.subTest(status=status):
+                trip = ServiceTrip(**service_data(status=status))
+                with self.assertRaises(InvalidTripStatusError):
+                    trip.service_area = "Sanayi"
+                self.assertEqual(trip.service_area, "Merkez")
+
+    # serves_area büyük/küçük harf farkını yok sayar ve metin olmayan girdiyi reddeder
+    def test_serves_area(self):
+        trip = ServiceTrip(**service_data(service_area="Merkez"))
+        self.assertTrue(trip.serves_area("merkez"))
+        self.assertTrue(trip.serves_area(" MERKEZ "))
+        self.assertFalse(trip.serves_area("Sanayi"))
+        self.assertFalse(trip.serves_area(None))
+
+    # to_dict bölgeyi içerir ve from_dict ile geri çevrilir
+    def test_dict_round_trip(self):
+        data = ServiceTrip(**service_data(status="active")).to_dict()
+        self.assertEqual(data["service_area"], "Merkez")
+        self.assertEqual(ServiceTrip.from_dict(data).to_dict(), data)
+
+    # from_dict bölge eksikse hata verir
+    def test_from_dict_requires_service_area(self):
+        with self.assertRaises(TripError) as context:
+            ServiceTrip.from_dict(make_data())
+        self.assertIn("service_area", str(context.exception))
+
+    # Üç tür aynı çağrıya farklı tüketimle cevap verir (çok biçimlilik)
+    def test_three_types_polymorphism(self):
+        trips = repo_trips()
+        self.assertEqual([trip.calculate_battery_consumption() for trip in trips], [25.75, 19.8, 23.5])
+        self.assertIsInstance(max(trips, key=lambda trip: trip.calculate_battery_consumption()), DeliveryTrip)
+        self.assertTrue(all(isinstance(trip, TripBase) for trip in trips))
+
+
+# TripRepository sınıfının davranışlarını test eder
+class TripRepositoryTests(unittest.TestCase):
+    # Eklenen sefer numarasıyla bulunur ve aynı nesne döner
+    def test_add_and_find_by_id(self):
+        repository, trip = TripRepository(), repo_trips()[0]
+        repository.add(trip)
+        self.assertIs(repository.find_by_id("T-1"), trip)
+        self.assertEqual(len(repository), 1)
+
+    # Aynı numaralı ikinci sefer reddedilir
+    def test_duplicate_id_rejected(self):
+        repository = filled_repository()
+        with self.assertRaises(DuplicateTripError):
+            repository.add(make_trip(trip_id="T-1"))
+        self.assertEqual(len(repository), 3)
+
+    # TripBase olmayan nesneler reddedilir
+    def test_non_trip_rejected(self):
+        for bad in (None, {"trip_id": "T-9"}, "T-9", 5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    TripRepository().add(bad)
+
+    # Olmayan numara TripNotFoundError verir
+    def test_find_by_id_not_found(self):
+        with self.assertRaises(TripNotFoundError):
+            filled_repository().find_by_id("T-99")
+
+    # Geçersiz numara InvalidIdentifierError verir
+    def test_find_by_id_invalid_identifier(self):
+        for bad in ("", None, 0, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidIdentifierError):
+                    filled_repository().find_by_id(bad)
+
+    # Numara aranırken baştaki ve sondaki boşluklar yok sayılır
+    def test_find_by_id_strips_text(self):
+        self.assertEqual(filled_repository().find_by_id(" T-2 ").trip_id, "T-2")
+
+    # Silinen sefer geri döner, depodan çıkar ve ikinci silme hata verir
+    def test_remove(self):
+        repository = filled_repository()
+        removed = repository.remove("T-2")
+        self.assertEqual(removed.trip_id, "T-2")
+        self.assertEqual(len(repository), 2)
+        with self.assertRaises(TripNotFoundError):
+            repository.remove("T-2")
+
+    # Silinen numara yeniden kullanılabilir
+    def test_removed_id_can_be_reused(self):
+        repository = filled_repository()
+        repository.remove("T-1")
+        repository.add(make_trip(trip_id="T-1"))
+        self.assertEqual(len(repository), 3)
+
+    # Araca göre filtre yalnızca o aracın seferlerini tarih sırasıyla verir
+    def test_find_by_vehicle(self):
+        repository = filled_repository()
+        self.assertEqual(ids_of(repository.find_by_vehicle("V-1")), ["T-1", "T-2"])
+        self.assertEqual(ids_of(repository.find_by_vehicle("V-2")), ["T-3"])
+        self.assertEqual(repository.find_by_vehicle("V-99"), [])
+
+    # Tarih aralığı filtresi sınırları dahil eder ve date nesnesi de kabul eder
+    def test_find_by_date_range(self):
+        repository = filled_repository()
+        self.assertEqual(ids_of(repository.find_by_date_range("2026-12-01", "2026-12-05")), ["T-1", "T-2"])
+        self.assertEqual(ids_of(repository.find_by_date_range("2026-12-05", "2026-12-05")), ["T-2"])
+        self.assertEqual(ids_of(repository.find_by_date_range(date(2026, 12, 2), date(2026, 12, 31))), ["T-2", "T-3"])
+        self.assertEqual(repository.find_by_date_range("2027-01-01", "2027-01-31"), [])
+
+    # Başlangıcı bitişten sonra olan veya hatalı tarih aralığı reddedilir
+    def test_invalid_date_range(self):
+        repository = filled_repository()
+        with self.assertRaises(InvalidTripDateError):
+            repository.find_by_date_range("2026-12-10", "2026-12-01")
+        with self.assertRaises(InvalidTripDateError):
+            repository.find_by_date_range("dün", "2026-12-01")
+
+    # Duruma göre filtre sefer durumu değişince güncel sonucu verir
+    def test_find_by_status(self):
+        repository = filled_repository()
+        self.assertEqual(ids_of(repository.find_by_status("planned")), ["T-1", "T-2", "T-3"])
+        repository.find_by_id("T-1").start()
+        self.assertEqual(ids_of(repository.find_by_status(" ACTIVE ")), ["T-1"])
+        self.assertEqual(repository.find_by_status("completed"), [])
+        with self.assertRaises(InvalidTripStatusError):
+            repository.find_by_status("flying")
+
+    # list_all tarihe göre sıralı yeni liste döndürür; listeyi değiştirmek depoyu etkilemez
+    def test_list_all_is_sorted_copy(self):
+        repository = filled_repository()
+        trips = repository.list_all()
+        self.assertEqual(ids_of(trips), ["T-1", "T-2", "T-3"])
+        trips.clear()
+        self.assertEqual(len(repository), 3)
+
+    # Boş depo boş liste döndürür
+    def test_empty_repository(self):
+        repository = TripRepository()
+        self.assertEqual((len(repository), repository.list_all(), repository.find_by_vehicle("V-1")), (0, [], []))
 
 
 if __name__ == "__main__":
