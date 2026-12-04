@@ -5,8 +5,8 @@ from app.modules.module_3 import exceptions
 from app.modules.module_3.base import TripBase, MAX_DISTANCE_KM
 from app.modules.module_3.exceptions import TripError, InvalidTripStatusError, InvalidIdentifierError
 from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError, InvalidCountError
-from app.modules.module_3.exceptions import InvalidServiceAreaError, DuplicateTripError, TripNotFoundError
-from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, ServiceTrip, MAX_DELIVERIES, MAX_PASSENGERS
+from app.modules.module_3.exceptions import InvalidServiceAreaError, DuplicateTripError, TripNotFoundError, InvalidTripTypeError
+from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, ServiceTrip, TripService, MAX_DELIVERIES, MAX_PASSENGERS
 from app.modules.module_3.repository import TripRepository
 
 
@@ -848,6 +848,176 @@ class TripRepositoryTests(unittest.TestCase):
     def test_empty_repository(self):
         repository = TripRepository()
         self.assertEqual((len(repository), repository.list_all(), repository.find_by_vehicle("V-1")), (0, [], []))
+
+
+# Servis testlerinde kullanılan, tür bazında ek alanlar
+EXTRA_FIELDS = {"delivery": {"delivery_count": 5}, "passenger": {"passenger_count": 10}, "service": {"service_area": "Merkez"}}
+
+
+# Boş bir depoyla yeni bir servis üretir
+def new_service():
+    return TripService(TripRepository())
+
+
+# Verilen türde (100 km'lik) seferi servis üzerinden oluşturur; istenen alanlar değiştirilebilir
+def create_via_service(service, trip_type="delivery", **overrides):
+    return service.create_trip(trip_type, **{**make_data(distance_km=100), **EXTRA_FIELDS[trip_type], **overrides})
+
+
+# TripService sınıfının davranışlarını test eder
+class TripServiceTests(unittest.TestCase):
+    # Servis her türde sefer oluşturur ve depoya ekler
+    def test_create_each_type(self):
+        for trip_type, trip_class in (("delivery", DeliveryTrip), ("passenger", PassengerTrip), ("service", ServiceTrip)):
+            with self.subTest(trip_type=trip_type):
+                service = new_service()
+                trip = create_via_service(service, trip_type)
+                self.assertIsInstance(trip, trip_class)
+                self.assertIs(service.get_trip("T-1"), trip)
+
+    # Tür adındaki büyük harf ve boşluklar yok sayılır
+    def test_trip_type_is_normalized(self):
+        trip = new_service().create_trip(" PASSENGER ", **make_data(), passenger_count=3)
+        self.assertIsInstance(trip, PassengerTrip)
+
+    # Bilinmeyen sefer türü InvalidTripTypeError verir
+    def test_unknown_trip_type(self):
+        for bad in ("night", "", None, 5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidTripTypeError):
+                    new_service().create_trip(bad, **make_data())
+
+    # Geçersiz alanla oluşturma hata verir ve depoya kayıt eklenmez
+    def test_invalid_fields_not_stored(self):
+        service = new_service()
+        with self.assertRaises(InvalidDistanceError):
+            create_via_service(service, "delivery", distance_km=-5)
+        with self.assertRaises(TripNotFoundError):
+            service.get_trip("T-1")
+
+    # Türe özgü alan eksikse program çökmez, TripError fırlatılır
+    def test_missing_type_specific_field(self):
+        with self.assertRaises(TripError):
+            new_service().create_trip("delivery", **make_data())
+
+    # Aynı numaralı ikinci sefer DuplicateTripError verir
+    def test_duplicate_trip_rejected(self):
+        service = new_service()
+        create_via_service(service)
+        with self.assertRaises(DuplicateTripError):
+            create_via_service(service, "passenger")
+
+    # Başlatma ve tamamlama durumu depodaki nesnede günceller
+    def test_start_and_complete(self):
+        service = new_service()
+        create_via_service(service)
+        self.assertEqual(service.start_trip("T-1").status, TripBase.STATUS_ACTIVE)
+        self.assertEqual(service.complete_trip("T-1").status, TripBase.STATUS_COMPLETED)
+        self.assertEqual(service.get_trip("T-1").status, TripBase.STATUS_COMPLETED)
+
+    # İptal edilmiş sefer yeniden başlatılamaz
+    def test_cancelled_trip_cannot_restart(self):
+        service = new_service()
+        create_via_service(service)
+        service.cancel_trip("T-1")
+        with self.assertRaises(InvalidTripStatusError):
+            service.start_trip("T-1")
+        self.assertEqual(service.get_trip("T-1").status, TripBase.STATUS_CANCELLED)
+
+    # Başlamamış sefer tamamlanamaz
+    def test_planned_trip_cannot_complete(self):
+        service = new_service()
+        create_via_service(service)
+        with self.assertRaises(InvalidTripStatusError):
+            service.complete_trip("T-1")
+
+    # Olmayan numaralı seferde hiçbir işlem yapılamaz
+    def test_unknown_trip_id(self):
+        service = new_service()
+        for action in (service.start_trip, service.complete_trip, service.cancel_trip, service.simulate_trip, service.calculate_consumption):
+            with self.subTest(action=action.__name__):
+                with self.assertRaises(TripNotFoundError):
+                    action("T-99")
+
+    # Simülasyon planlı seferi başlatıp tamamlar, aktif seferi yalnızca tamamlar
+    def test_simulate_trip(self):
+        service = new_service()
+        create_via_service(service)
+        create_via_service(service, "passenger", trip_id="T-2")
+        service.start_trip("T-2")
+        self.assertEqual(service.simulate_trip("T-1").status, TripBase.STATUS_COMPLETED)
+        self.assertEqual(service.simulate_trip("T-2").status, TripBase.STATUS_COMPLETED)
+
+    # Tamamlanmış veya iptal edilmiş sefer simüle edilemez
+    def test_simulate_finished_trip_rejected(self):
+        service = new_service()
+        create_via_service(service)
+        create_via_service(service, "service", trip_id="T-2")
+        service.cancel_trip("T-2")
+        service.simulate_trip("T-1")
+        for trip_id in ("T-1", "T-2"):
+            with self.subTest(trip_id=trip_id):
+                with self.assertRaises(InvalidTripStatusError):
+                    service.simulate_trip(trip_id)
+
+    # Servis her türün kendi tüketim formülünü kullanır
+    def test_calculate_consumption_per_type(self):
+        for trip_type, expected in (("delivery", 25.75), ("passenger", 19.8), ("service", 23.5)):
+            with self.subTest(trip_type=trip_type):
+                service = new_service()
+                create_via_service(service, trip_type)
+                self.assertEqual(service.calculate_consumption("T-1"), expected)
+
+    # Tüketim batarya kapasitesine göre yüzde olarak hesaplanır, hatalı kapasite reddedilir
+    def test_calculate_battery_percent(self):
+        service = new_service()
+        create_via_service(service)
+        self.assertEqual(service.calculate_battery_percent("T-1", 60), 42.92)
+        for bad in (0, -5, "60", None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    service.calculate_battery_percent("T-1", bad)
+
+    # Tahmin seferi değiştirmeden farklı mesafe için türe özgü tüketimi verir
+    def test_estimate_consumption(self):
+        service = new_service()
+        create_via_service(service)
+        create_via_service(service, "passenger", trip_id="T-2")
+        self.assertEqual(service.estimate_consumption("T-1", 200), 50.75)
+        self.assertEqual(service.estimate_consumption("T-2", 200), 39.6)
+        self.assertEqual(service.get_trip("T-1").distance_km, 100.0)
+        self.assertEqual(service.get_trip("T-1").status, TripBase.STATUS_PLANNED)
+
+    # Tahmin biten sefer için de çalışır ve geçersiz mesafeyi reddeder
+    def test_estimate_consumption_edge_cases(self):
+        service = new_service()
+        create_via_service(service)
+        service.simulate_trip("T-1")
+        self.assertEqual(service.estimate_consumption("T-1", 100), 25.75)
+        for bad in (0, -1, "5", None, MAX_DISTANCE_KM + 1):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidDistanceError):
+                    service.estimate_consumption("T-1", bad)
+
+    # Servis yalnızca TripRepository ile kurulabilir
+    def test_constructor_requires_repository(self):
+        for bad in (None, [], {}, "depo"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    TripService(bad)
+
+    # Dışarıdan verilen dolu depo servis tarafından kullanılır
+    def test_service_uses_given_repository(self):
+        repository = filled_repository()
+        TripService(repository).start_trip("T-1")
+        self.assertEqual(repository.find_by_id("T-1").status, TripBase.STATUS_ACTIVE)
+
+    # Sınıf metotları desteklenen türleri ve karşılık gelen sınıfları verir
+    def test_class_methods(self):
+        self.assertEqual(TripService.available_types(), ("delivery", "passenger", "service"))
+        self.assertIs(TripService.get_trip_class("SERVICE"), ServiceTrip)
+        with self.assertRaises(InvalidTripTypeError):
+            TripService.get_trip_class("night")
 
 
 if __name__ == "__main__":

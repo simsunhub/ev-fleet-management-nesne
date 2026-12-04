@@ -1,5 +1,6 @@
 from app.modules.module_3.base import TripBase
-from app.modules.module_3.exceptions import InvalidServiceAreaError
+from app.modules.module_3.exceptions import TripError, InvalidServiceAreaError, InvalidTripTypeError
+from app.modules.module_3.repository import TripRepository
 
 MAX_DELIVERIES = 500
 MAX_PASSENGERS = 60
@@ -116,3 +117,77 @@ class ServiceTrip(TripBase):
         if not isinstance(value, str) or len(value.strip()) < 2:
             raise InvalidServiceAreaError("Hizmet bölgesi en az 2 karakterli bir metin olmalıdır")
         return value.strip()
+
+
+# Sefer iş kurallarını yöneten servis; seferler dışarıdan verilen depoda tutulur
+class TripService:
+    TRIP_TYPES = {"delivery": DeliveryTrip, "passenger": PassengerTrip, "service": ServiceTrip}
+
+    # Servisi verilen sefer deposuyla kurar
+    def __init__(self, repository):
+        if not isinstance(repository, TripRepository):
+            raise TripError("Servis bir TripRepository nesnesiyle oluşturulmalıdır")
+        self._repository = repository
+
+    # Desteklenen sefer türü adlarını sıralı olarak döndürür
+    @classmethod
+    def available_types(cls):
+        return tuple(sorted(cls.TRIP_TYPES))
+
+    # Tür adına karşılık gelen sefer sınıfını döndürür; bilinmeyen türde hata verir
+    @classmethod
+    def get_trip_class(cls, trip_type):
+        key = trip_type.strip().lower() if isinstance(trip_type, str) else None
+        if key not in cls.TRIP_TYPES:
+            raise InvalidTripTypeError(f"Geçersiz sefer türü: {trip_type!r}. Geçerli türler: {', '.join(cls.available_types())}")
+        return cls.TRIP_TYPES[key]
+
+    # Verilen türde yeni sefer oluşturur ve depoya ekler
+    def create_trip(self, trip_type, **fields):
+        trip = self.get_trip_class(trip_type).from_dict(fields)
+        self._repository.add(trip)
+        return trip
+
+    # Numarasına göre seferi getirir
+    def get_trip(self, trip_id):
+        return self._repository.find_by_id(trip_id)
+
+    # Seferi başlatır (planned -> active)
+    def start_trip(self, trip_id):
+        return self._run_action(trip_id, "start")
+
+    # Seferi tamamlar (active -> completed)
+    def complete_trip(self, trip_id):
+        return self._run_action(trip_id, "complete")
+
+    # Seferi iptal eder (planned veya active -> cancelled)
+    def cancel_trip(self, trip_id):
+        return self._run_action(trip_id, "cancel")
+
+    # Seferi simüle eder: planlıysa başlatır, ardından tamamlar
+    def simulate_trip(self, trip_id):
+        trip = self.get_trip(trip_id)
+        if trip.status == TripBase.STATUS_PLANNED:
+            trip.start()
+        trip.complete()
+        return trip
+
+    # Seferin batarya tüketimini kWh olarak hesaplar
+    def calculate_consumption(self, trip_id):
+        return self.get_trip(trip_id).calculate_battery_consumption()
+
+    # Seferin tüketimini verilen batarya kapasitesine göre yüzde olarak hesaplar
+    def calculate_battery_percent(self, trip_id, battery_capacity_kwh):
+        return self.get_trip(trip_id).calculate_battery_percent(battery_capacity_kwh)
+
+    # Seferi değiştirmeden, farklı bir mesafe için tüketimi tahmin eder
+    def estimate_consumption(self, trip_id, distance_km):
+        trip = self.get_trip(trip_id)
+        what_if = type(trip).from_dict({**trip.to_dict(), "distance_km": distance_km})
+        return what_if.calculate_battery_consumption()
+
+    # Seferi bulup verilen işlemi (start, complete, cancel) uygular
+    def _run_action(self, trip_id, action):
+        trip = self.get_trip(trip_id)
+        getattr(trip, action)()
+        return trip

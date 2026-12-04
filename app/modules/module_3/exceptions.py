@@ -38,6 +38,11 @@ class InvalidServiceAreaError(TripError):
     pass
 
 
+# Bilinmeyen sefer türü hatası
+class InvalidTripTypeError(TripError):
+    pass
+
+
 # İstenen sefer kaydı bulunamadığında fırlatılan hata
 class TripNotFoundError(TripError):
     pass
