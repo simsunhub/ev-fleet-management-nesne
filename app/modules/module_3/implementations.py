@@ -1,3 +1,5 @@
+from collections import Counter
+
 from app.modules.module_3.base import TripBase
 from app.modules.module_3.exceptions import TripError, InvalidServiceAreaError, InvalidTripTypeError
 from app.modules.module_3.repository import TripRepository
@@ -185,6 +187,42 @@ class TripService:
         trip = self.get_trip(trip_id)
         what_if = type(trip).from_dict({**trip.to_dict(), "distance_km": distance_km})
         return what_if.calculate_battery_consumption()
+
+    # Sürücünün seferlerini tarihe göre sıralı döndürür
+    def list_trips_by_driver(self, driver_name):
+        return self._repository.find_by_driver(driver_name)
+
+    # Sürücünün seferlerinin toplam kilometresini verir; varsayılan olarak yalnızca tamamlananlar, status=None ise hepsi
+    def total_distance_by_driver(self, driver_name, status=TripBase.STATUS_COMPLETED):
+        trips = self.list_trips_by_driver(driver_name)
+        if status is not None:
+            key = TripBase.validate_status(status)
+            trips = [trip for trip in trips if trip.status == key]
+        return round(sum(trip.distance_km for trip in trips), 2)
+
+    # Tarih aralığındaki seferlerden rapor üretir; toplam km ve tüketimde iptal edilenler hariçtir
+    def generate_report(self, start_date, end_date):
+        trips = self._repository.find_by_date_range(start_date, end_date)
+        counted = [trip for trip in trips if trip.status != TripBase.STATUS_CANCELLED]
+        return {
+            "start_date": TripBase.parse_date(start_date).isoformat(),
+            "end_date": TripBase.parse_date(end_date).isoformat(),
+            "trip_count": len(trips),
+            "by_status": dict(Counter(trip.status for trip in trips)),
+            "by_type": dict(Counter(type(trip).__name__ for trip in trips)),
+            "total_distance_km": round(sum(trip.distance_km for trip in counted), 2),
+            "total_consumption_kwh": round(sum(trip.calculate_battery_consumption() for trip in counted), 2),
+            "summaries": [trip.get_trip_summary() for trip in trips],
+        }
+
+    # Rapor sözlüğünü okunabilir, çok satırlı metne çevirir
+    @staticmethod
+    def format_report(report):
+        lines = [f"Sefer raporu: {report['start_date']} - {report['end_date']}", f"Sefer sayısı: {report['trip_count']}"]
+        lines += [f"Durumlar: {report['by_status']}", f"Türler: {report['by_type']}"]
+        lines += [f"Toplam mesafe (iptal hariç): {report['total_distance_km']} km"]
+        lines += [f"Toplam tüketim (iptal hariç): {report['total_consumption_kwh']} kWh"]
+        return "\n".join(lines + [f"  - {summary}" for summary in report["summaries"]])
 
     # Seferi bulup verilen işlemi (start, complete, cancel) uygular
     def _run_action(self, trip_id, action):

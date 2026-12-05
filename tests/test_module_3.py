@@ -1020,5 +1020,128 @@ class TripServiceTests(unittest.TestCase):
             TripService.get_trip_class("night")
 
 
+# Dört seferli (farklı sürücü yazımı, tarih ve durumda) bir servis hazırlar
+def report_service():
+    service = new_service()
+    create_via_service(service, "delivery", trip_id="T-1", driver_name="Ali Veli", trip_date="2026-12-01")
+    create_via_service(service, "passenger", trip_id="T-2", driver_name="Ayşe Kaya", trip_date="2026-12-05")
+    create_via_service(service, "service", trip_id="T-3", driver_name="ali veli", trip_date="2026-12-10")
+    create_via_service(service, "delivery", trip_id="T-4", driver_name="Ali Veli", trip_date="2026-12-12", distance_km=50, delivery_count=2)
+    service.simulate_trip("T-1")
+    service.start_trip("T-2")
+    service.cancel_trip("T-3")
+    return service
+
+
+# TripRepository.find_by_driver filtresini test eder
+class DriverFilterTests(unittest.TestCase):
+    # Sürücü adı büyük/küçük harf ve boşluk farkı gözetmeden eşleşir
+    def test_find_by_driver_ignores_case_and_spaces(self):
+        for name in ("Ali Veli", "ali veli", "  ALI VELI "):
+            with self.subTest(name=name):
+                self.assertEqual(ids_of(filled_repository().find_by_driver(name)), ["T-1", "T-2", "T-3"])
+
+    # Eşleşmeyen sürücü için boş liste döner
+    def test_find_by_driver_unknown_driver(self):
+        self.assertEqual(filled_repository().find_by_driver("Kimse Yok"), [])
+
+    # Boş veya metin olmayan sürücü adı reddedilir
+    def test_find_by_driver_invalid_name(self):
+        for bad in (None, "", "   ", 5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(InvalidDriverError):
+                    filled_repository().find_by_driver(bad)
+
+
+# TripService sürücü sorgularını test eder
+class TripServiceDriverTests(unittest.TestCase):
+    # Sürücünün seferleri tarihe göre sıralı gelir, yazım farkı yok sayılır
+    def test_list_trips_by_driver(self):
+        service = report_service()
+        self.assertEqual(ids_of(service.list_trips_by_driver("ali veli")), ["T-1", "T-3", "T-4"])
+        self.assertEqual(ids_of(service.list_trips_by_driver("AYŞE KAYA")), ["T-2"])
+        self.assertEqual(service.list_trips_by_driver("Kimse Yok"), [])
+
+    # Varsayılan olarak yalnızca tamamlanan seferlerin kilometresi toplanır
+    def test_total_distance_default_counts_completed_only(self):
+        service = report_service()
+        self.assertEqual(service.total_distance_by_driver("Ali Veli"), 100.0)
+        self.assertEqual(service.total_distance_by_driver("Ayşe Kaya"), 0.0)
+
+    # status=None bütün seferleri, status verilirse yalnızca o durumdakileri toplar
+    def test_total_distance_with_status_options(self):
+        service = report_service()
+        self.assertEqual(service.total_distance_by_driver("Ali Veli", status=None), 250.0)
+        self.assertEqual(service.total_distance_by_driver("Ali Veli", status="planned"), 50.0)
+        self.assertEqual(service.total_distance_by_driver("Ali Veli", status=" CANCELLED "), 100.0)
+
+    # Bilinmeyen sürücünün toplamı sıfırdır
+    def test_total_distance_unknown_driver_is_zero(self):
+        self.assertEqual(report_service().total_distance_by_driver("Kimse Yok", status=None), 0.0)
+
+    # Geçersiz sürücü adı veya durum hata verir
+    def test_total_distance_invalid_arguments(self):
+        service = report_service()
+        with self.assertRaises(InvalidDriverError):
+            service.total_distance_by_driver("")
+        with self.assertRaises(InvalidTripStatusError):
+            service.total_distance_by_driver("Ali Veli", status="flying")
+
+
+# TripService rapor üretimini test eder
+class TripServiceReportTests(unittest.TestCase):
+    # Geniş aralıkta sayılar, toplamlar ve türe/duruma göre dağılım doğru çıkar
+    def test_full_range_report(self):
+        report = report_service().generate_report("2026-12-01", "2026-12-31")
+        self.assertEqual(report["trip_count"], 4)
+        self.assertEqual(report["by_status"], {"completed": 1, "active": 1, "cancelled": 1, "planned": 1})
+        self.assertEqual(report["by_type"], {"DeliveryTrip": 2, "PassengerTrip": 1, "ServiceTrip": 1})
+        self.assertEqual(report["total_distance_km"], 250.0)
+        self.assertEqual(report["total_consumption_kwh"], 58.35)
+
+    # Rapor tarihleri metin olarak yazılır ve date nesnesi de kabul edilir
+    def test_report_dates(self):
+        report = report_service().generate_report(date(2026, 12, 1), date(2026, 12, 31))
+        self.assertEqual((report["start_date"], report["end_date"], report["trip_count"]), ("2026-12-01", "2026-12-31", 4))
+
+    # Çok biçimlilik: aynı çağrıyla her türün kendi özeti rapora girer
+    def test_report_summaries_are_type_specific(self):
+        report = report_service().generate_report("2026-12-01", "2026-12-31")
+        titles = [summary.split(" |")[0] for summary in report["summaries"]]
+        self.assertEqual(titles, ["Teslimat seferi", "Yolcu seferi", "Hizmet seferi", "Teslimat seferi"])
+
+    # Dar aralık yalnızca o tarihlerdeki seferleri içerir; iptal edilen toplamlara girmez
+    def test_narrow_range_excludes_cancelled_from_totals(self):
+        report = report_service().generate_report("2026-12-05", "2026-12-10")
+        self.assertEqual(report["trip_count"], 2)
+        self.assertEqual(report["total_distance_km"], 100.0)
+        self.assertEqual(report["total_consumption_kwh"], 19.8)
+
+    # Seferi olmayan aralıkta rapor boş ama geçerlidir
+    def test_empty_range_report(self):
+        report = report_service().generate_report("2027-01-01", "2027-01-31")
+        self.assertEqual((report["trip_count"], report["by_status"], report["by_type"], report["summaries"]), (0, {}, {}, []))
+        self.assertEqual((report["total_distance_km"], report["total_consumption_kwh"]), (0.0, 0.0))
+
+    # Başlangıcı bitişten sonra olan veya hatalı tarih reddedilir
+    def test_report_invalid_range(self):
+        service = report_service()
+        with self.assertRaises(InvalidTripDateError):
+            service.generate_report("2026-12-31", "2026-12-01")
+        with self.assertRaises(InvalidTripDateError):
+            service.generate_report("dün", "2026-12-01")
+
+    # format_report başlık, toplamlar ve her sefer için bir satır üretir
+    def test_format_report(self):
+        service = report_service()
+        text = TripService.format_report(service.generate_report("2026-12-01", "2026-12-31"))
+        self.assertIn("Sefer raporu: 2026-12-01 - 2026-12-31", text)
+        self.assertIn("Sefer sayısı: 4", text)
+        self.assertIn("Toplam mesafe (iptal hariç): 250.0 km", text)
+        self.assertIn("Toplam tüketim (iptal hariç): 58.35 kWh", text)
+        self.assertEqual(len(text.splitlines()), 6 + 4)
+        self.assertEqual(sum(line.startswith("  - ") for line in text.splitlines()), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,10 +1,17 @@
 from app.modules.module_3.base import TripBase
-from app.modules.module_3.exceptions import TripError, TripNotFoundError, DuplicateTripError, InvalidTripDateError
+from app.modules.module_3.exceptions import TripError, TripNotFoundError, DuplicateTripError, InvalidTripDateError, InvalidDriverError
 
 
 # Seferleri önce tarihe, sonra numaraya göre sıralamak için anahtar üretir
 def _order(trip):
     return (trip.trip_date, str(trip.trip_id))
+
+
+# Sürücü adını aramada karşılaştırmak için sadeleştirir (boşluk ve büyük/küçük harf farkı yok sayılır)
+def _driver_key(name):
+    if not isinstance(name, str) or not name.strip():
+        raise InvalidDriverError("Sürücü adı boş olmayan bir metin olmalıdır")
+    return name.strip().casefold()
 
 
 # Sefer kayıtlarını bellekte sözlük olarak tutan ve filtreleyen depo
@@ -46,6 +53,11 @@ class TripRepository:
     def find_by_vehicle(self, vehicle_id):
         key = TripBase.validate_identifier(vehicle_id, "vehicle_id")
         return [trip for trip in self.list_all() if trip.vehicle_id == key]
+
+    # Sürücü adına göre seferleri döndürür (büyük/küçük harf farkı yok sayılır)
+    def find_by_driver(self, driver_name):
+        key = _driver_key(driver_name)
+        return [trip for trip in self.list_all() if _driver_key(trip.driver_name) == key]
 
     # Verilen durumdaki seferleri döndürür
     def find_by_status(self, status):
