@@ -43,6 +43,11 @@ class InvalidTripTypeError(TripError):
     pass
 
 
+# Araç sefere hazır olmadığında (müsait değil veya batarya yetersiz) fırlatılan hata
+class VehicleNotReadyError(TripError):
+    pass
+
+
 # İstenen sefer kaydı bulunamadığında fırlatılan hata
 class TripNotFoundError(TripError):
     pass

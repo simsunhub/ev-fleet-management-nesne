@@ -2,10 +2,13 @@ from collections import Counter
 
 from app.modules.module_3.base import TripBase
 from app.modules.module_3.exceptions import TripError, InvalidServiceAreaError, InvalidTripTypeError
+from app.modules.module_3.exceptions import InvalidTripStatusError, VehicleNotReadyError
 from app.modules.module_3.repository import TripRepository
 
 MAX_DELIVERIES = 500
 MAX_PASSENGERS = 60
+DEFAULT_RESERVE_PERCENT = 10.0
+VEHICLE_AVAILABLE = "available"
 
 
 # Yük taşıyan teslimat seferi; her teslimat durağı ek enerji tüketir
@@ -125,11 +128,12 @@ class ServiceTrip(TripBase):
 class TripService:
     TRIP_TYPES = {"delivery": DeliveryTrip, "passenger": PassengerTrip, "service": ServiceTrip}
 
-    # Servisi verilen sefer deposuyla kurar
-    def __init__(self, repository):
+    # Servisi verilen sefer deposu ve isteğe bağlı araç servisiyle (Modül 1) kurar
+    def __init__(self, repository, vehicle_service=None):
         if not isinstance(repository, TripRepository):
             raise TripError("Servis bir TripRepository nesnesiyle oluşturulmalıdır")
         self._repository = repository
+        self._vehicle_service = vehicle_service
 
     # Desteklenen sefer türü adlarını sıralı olarak döndürür
     @classmethod
@@ -229,3 +233,95 @@ class TripService:
         trip = self.get_trip(trip_id)
         getattr(trip, action)()
         return trip
+
+    # Araç servisini döndürür; servis verilmemişse hata verir
+    def _require_vehicle_service(self):
+        if self._vehicle_service is None:
+            raise TripError("Bu işlem için servis bir araç servisiyle (Modül 1) oluşturulmalıdır")
+        return self._vehicle_service
+
+    # Seferin verilen duruma geçebildiğini doğrular; geçemiyorsa araca dokunmadan hata verir
+    def _ensure_transition(self, trip, target_status):
+        if not trip.can_transition_to(target_status):
+            raise InvalidTripStatusError(f"'{trip.status}' durumundan '{target_status}' durumuna geçilemez")
+
+    # Tahmini tüketime yedek payını ekleyerek aracın sefer için gereken batarya yüzdesini hesaplar
+    def _required_battery_percent(self, trip_id, reserve_percent):
+        if isinstance(reserve_percent, bool) or not isinstance(reserve_percent, (int, float)) or not 0 <= reserve_percent <= 100:
+            raise TripError("Yedek payı 0 ile 100 arasında bir sayı olmalıdır")
+        return round(self.estimate_battery_percent(trip_id) + reserve_percent, 2)
+
+    # Seferin tahmini tüketimini, aracın batarya kapasitesine göre yüzde olarak hesaplar
+    def estimate_battery_percent(self, trip_id):
+        trip = self.get_trip(trip_id)
+        vehicle = self._require_vehicle_service().get_vehicle(trip.vehicle_id)
+        return trip.calculate_battery_percent(vehicle.battery_capacity_kwh)
+
+    # Aracın uygunluğunu ve bataryasını (tahmini tüketim + yedek pay) araç servisinde denetler
+    def check_vehicle_ready(self, trip_id, reserve_percent=DEFAULT_RESERVE_PERCENT):
+        required = self._required_battery_percent(trip_id, reserve_percent)
+        if required > 100:
+            return {"is_ready": False, "reason": "trip_exceeds_battery_capacity"}
+        return self._vehicle_service.check_trip_readiness(self.get_trip(trip_id).vehicle_id, required_battery=required)
+
+    # Aracı denetler; hazırsa aracı sefere atar ve seferi başlatır, değilse VehicleNotReadyError verir
+    def start_trip_with_vehicle(self, trip_id, reserve_percent=DEFAULT_RESERVE_PERCENT):
+        vehicle_service = self._require_vehicle_service()
+        trip = self.get_trip(trip_id)
+        self._ensure_transition(trip, TripBase.STATUS_ACTIVE)
+        readiness = self.check_vehicle_ready(trip_id, reserve_percent)
+        if not readiness["is_ready"]:
+            raise VehicleNotReadyError(f"Araç sefere hazır değil: {readiness['reason']}")
+        vehicle_service.assign_vehicle_to_trip(trip.vehicle_id, min_battery=self._required_battery_percent(trip_id, reserve_percent))
+        trip.start()
+        return trip
+
+    # Seferi tamamlar ve aracın bataryasını düşürür; araç servisinin sonuç sözlüğünü döndürür
+    def complete_trip_with_vehicle(self, trip_id):
+        vehicle_service = self._require_vehicle_service()
+        trip = self.get_trip(trip_id)
+        self._ensure_transition(trip, TripBase.STATUS_COMPLETED)
+        result = vehicle_service.complete_trip_for_vehicle(trip.vehicle_id, distance_km=trip.distance_km)
+        trip.complete()
+        return result
+
+    # Seferi iptal eder; sefer başlamışsa aracı tekrar müsait yapar
+    def cancel_trip_with_vehicle(self, trip_id):
+        vehicle_service = self._require_vehicle_service()
+        trip = self.get_trip(trip_id)
+        self._ensure_transition(trip, TripBase.STATUS_CANCELLED)
+        if trip.status == TripBase.STATUS_ACTIVE:
+            vehicle_service.change_vehicle_status(trip.vehicle_id, VEHICLE_AVAILABLE)
+        trip.cancel()
+        return trip
+
+
+DEFAULT_TRIP_PLANS = [
+    {"type": "passenger", "fields": {"trip_id": "T-001", "vehicle_id": "VH-001", "driver_name": "Ali Veli", "distance_km": 120, "trip_date": "2026-12-10", "passenger_count": 4}},
+    {"type": "delivery", "fields": {"trip_id": "T-002", "vehicle_id": "VH-002", "driver_name": "Ayşe Kaya", "distance_km": 60, "trip_date": "2026-12-10", "delivery_count": 8}},
+    {"type": "passenger", "fields": {"trip_id": "T-003", "vehicle_id": "VH-003", "driver_name": "Mehmet Demir", "distance_km": 50, "trip_date": "2026-12-11", "passenger_count": 12}},
+]
+
+
+# Modül 1 araç servisiyle bütünleşik sefer senaryosunu çalıştırır; planlar [{"type", "fields"}] biçiminde dışarıdan verilebilir
+def run_integrated_trip_step(vehicle_service, trip_plans=None):
+    service = TripService(TripRepository(), vehicle_service)
+    created = []
+    for plan in DEFAULT_TRIP_PLANS if trip_plans is None else trip_plans:
+        trip = service.create_trip(plan["type"], **plan["fields"])
+        created.append(trip)
+        print(f"  Sefer planlandı: {trip.get_trip_summary()}")
+        try:
+            estimated = service.estimate_battery_percent(trip.trip_id)
+            service.start_trip_with_vehicle(trip.trip_id)
+            result = service.complete_trip_with_vehicle(trip.trip_id)
+        except VehicleNotReadyError as error:
+            service.cancel_trip_with_vehicle(trip.trip_id)
+            print(f"  {trip.trip_id} iptal edildi: {error}")
+        else:
+            print(f"  {trip.trip_id} tamamlandı | tahmini tüketim: %{estimated} | araçtan düşen: %{result['battery_consumed']} "
+                  f"| kalan: %{result['remaining_battery']} | şarj gerekli: {result['needs_charging']}")
+    if created:
+        dates = sorted(trip.trip_date for trip in created)
+        print(TripService.format_report(service.generate_report(dates[0], dates[-1])))
+    return service

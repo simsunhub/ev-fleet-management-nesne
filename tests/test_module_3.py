@@ -1,12 +1,16 @@
+import io
 import unittest
+from contextlib import redirect_stdout
 from datetime import date, datetime
+from types import SimpleNamespace
 
 from app.modules.module_3 import exceptions
 from app.modules.module_3.base import TripBase, MAX_DISTANCE_KM
 from app.modules.module_3.exceptions import TripError, InvalidTripStatusError, InvalidIdentifierError
 from app.modules.module_3.exceptions import InvalidDistanceError, InvalidDriverError, InvalidTripDateError, InvalidCountError
-from app.modules.module_3.exceptions import InvalidServiceAreaError, DuplicateTripError, TripNotFoundError, InvalidTripTypeError
-from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, ServiceTrip, TripService, MAX_DELIVERIES, MAX_PASSENGERS
+from app.modules.module_3.exceptions import InvalidServiceAreaError, DuplicateTripError, TripNotFoundError, InvalidTripTypeError, VehicleNotReadyError
+from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, ServiceTrip, TripService
+from app.modules.module_3.implementations import MAX_DELIVERIES, MAX_PASSENGERS, run_integrated_trip_step
 from app.modules.module_3.repository import TripRepository
 
 
@@ -1141,6 +1145,216 @@ class TripServiceReportTests(unittest.TestCase):
         self.assertIn("Toplam tüketim (iptal hariç): 58.35 kWh", text)
         self.assertEqual(len(text.splitlines()), 6 + 4)
         self.assertEqual(sum(line.startswith("  - ") for line in text.splitlines()), 4)
+
+
+# Modül 1'in VehicleService sözleşmesini taklit eden, testlerde kullanılan sahte araç servisi
+class FakeVehicleService:
+    # Araçları {numara: (kapasite_kwh, batarya_yüzdesi)} sözlüğünden kurar
+    def __init__(self, vehicles):
+        self.vehicles = {}
+        self.status_changes = []
+        for key, (capacity, level) in vehicles.items():
+            self.vehicles[key] = SimpleNamespace(vehicle_id=key, battery_capacity_kwh=capacity, battery_level=level, status="available")
+
+    # Aracı numarasıyla döndürür
+    def get_vehicle(self, vehicle_id):
+        return self.vehicles[vehicle_id]
+
+    # Araç müsaitse ve batarya yeterliyse hazır sonucunu, değilse nedenini döndürür
+    def check_trip_readiness(self, vehicle_id, required_battery=20.0):
+        vehicle = self.get_vehicle(vehicle_id)
+        if vehicle.status != "available":
+            return {"is_ready": False, "reason": "vehicle_not_available"}
+        if vehicle.battery_level < required_battery:
+            return {"is_ready": False, "reason": "insufficient_battery"}
+        return {"is_ready": True, "reason": "ready"}
+
+    # Aracı sefere atar (durumu on_trip olur)
+    def assign_vehicle_to_trip(self, vehicle_id, min_battery=20.0):
+        vehicle = self.get_vehicle(vehicle_id)
+        vehicle.status = "on_trip"
+        return vehicle
+
+    # Bataryayı kilometre başına 0.2 kWh düşürür, aracı müsait yapar ve sonucu döndürür
+    def complete_trip_for_vehicle(self, vehicle_id, distance_km):
+        vehicle = self.get_vehicle(vehicle_id)
+        consumed = round(distance_km * 0.2 / vehicle.battery_capacity_kwh * 100, 2)
+        vehicle.battery_level = round(vehicle.battery_level - consumed, 2)
+        vehicle.status = "available"
+        return {"distance_km": distance_km, "battery_consumed": consumed, "remaining_battery": vehicle.battery_level, "needs_charging": vehicle.battery_level < 20.0}
+
+    # Araç durumunu değiştirir ve değişikliği kayıt altına alır
+    def change_vehicle_status(self, vehicle_id, target_status):
+        self.get_vehicle(vehicle_id).status = target_status
+        self.status_changes.append((vehicle_id, target_status))
+
+
+# Sahte araç servisine bağlı bir sefer servisi üretir (VH-1: 100 kWh, %80 batarya; VH-2: 100 kWh, %15 batarya)
+def integrated_service():
+    vehicles = FakeVehicleService({"VH-1": (100.0, 80.0), "VH-2": (100.0, 15.0)})
+    return TripService(TripRepository(), vehicles), vehicles
+
+
+# Verilen araç için 100 km'lik, 10 yolculu (tahmini 19.8 kWh) yolcu seferi planlar; istenen alanlar değiştirilebilir
+def plan_trip(service, vehicle_id="VH-1", **overrides):
+    return service.create_trip("passenger", **{**make_data(distance_km=100, vehicle_id=vehicle_id), "passenger_count": 10, **overrides})
+
+
+# TripService'in araç servisiyle (Modül 1) entegrasyonunu sahte servisle test eder
+class TripVehicleIntegrationTests(unittest.TestCase):
+    # Tahmini tüketim, aracın batarya kapasitesine göre yüzde olarak hesaplanır
+    def test_estimate_battery_percent(self):
+        service, _ = integrated_service()
+        plan_trip(service)
+        self.assertEqual(service.estimate_battery_percent("T-1"), 19.8)
+
+    # Batarya yeterliyse araç hazır sayılır
+    def test_vehicle_ready(self):
+        service, _ = integrated_service()
+        plan_trip(service)
+        self.assertEqual(service.check_vehicle_ready("T-1"), {"is_ready": True, "reason": "ready"})
+
+    # Batarya tahmini tüketim ve yedek paya yetmiyorsa araç hazır sayılmaz
+    def test_vehicle_not_ready_when_battery_low(self):
+        service, _ = integrated_service()
+        plan_trip(service, "VH-2")
+        self.assertEqual(service.check_vehicle_ready("T-1"), {"is_ready": False, "reason": "insufficient_battery"})
+
+    # Yedek payı büyüdükçe sınırdaki araç hazır olmaktan çıkar
+    def test_reserve_percent_matters(self):
+        service, _ = integrated_service()
+        plan_trip(service)
+        self.assertTrue(service.check_vehicle_ready("T-1", reserve_percent=50)["is_ready"])
+        self.assertFalse(service.check_vehicle_ready("T-1", reserve_percent=70)["is_ready"])
+
+    # Geçersiz yedek payı reddedilir
+    def test_invalid_reserve_percent(self):
+        service, _ = integrated_service()
+        plan_trip(service)
+        for bad in (-1, 101, "10", None, True):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    service.check_vehicle_ready("T-1", reserve_percent=bad)
+
+    # Sefer aracın bataryasından fazlasını gerektiriyorsa hazır sayılmaz
+    def test_trip_exceeding_capacity_is_not_ready(self):
+        service, _ = integrated_service()
+        plan_trip(service, trip_id="T-9", distance_km=1000)
+        readiness = service.check_vehicle_ready("T-9")
+        self.assertEqual((readiness["is_ready"], readiness["reason"]), (False, "trip_exceeds_battery_capacity"))
+
+    # Hazır araçla sefer başlar: sefer aktif olur, araç sefere atanır
+    def test_start_trip_with_vehicle(self):
+        service, vehicles = integrated_service()
+        plan_trip(service)
+        trip = service.start_trip_with_vehicle("T-1")
+        self.assertEqual((trip.status, vehicles.get_vehicle("VH-1").status), (TripBase.STATUS_ACTIVE, "on_trip"))
+
+    # Hazır olmayan araçla sefer başlamaz; sefer planlı, araç müsait kalır
+    def test_start_trip_vehicle_not_ready(self):
+        service, vehicles = integrated_service()
+        plan_trip(service, "VH-2")
+        with self.assertRaises(VehicleNotReadyError) as context:
+            service.start_trip_with_vehicle("T-1")
+        self.assertIn("insufficient_battery", str(context.exception))
+        self.assertEqual((service.get_trip("T-1").status, vehicles.get_vehicle("VH-2").status), (TripBase.STATUS_PLANNED, "available"))
+
+    # İptal edilmiş sefer başlatılamaz ve araca dokunulmaz
+    def test_start_cancelled_trip_leaves_vehicle_alone(self):
+        service, vehicles = integrated_service()
+        plan_trip(service)
+        service.cancel_trip("T-1")
+        with self.assertRaises(InvalidTripStatusError):
+            service.start_trip_with_vehicle("T-1")
+        self.assertEqual(vehicles.get_vehicle("VH-1").status, "available")
+
+    # Tamamlama seferi bitirir, aracın bataryasını düşürür ve aracı müsait yapar
+    def test_complete_trip_with_vehicle(self):
+        service, vehicles = integrated_service()
+        plan_trip(service)
+        service.start_trip_with_vehicle("T-1")
+        result = service.complete_trip_with_vehicle("T-1")
+        self.assertEqual(service.get_trip("T-1").status, TripBase.STATUS_COMPLETED)
+        self.assertEqual((result["battery_consumed"], result["remaining_battery"], result["needs_charging"]), (20.0, 60.0, False))
+        self.assertEqual(vehicles.get_vehicle("VH-1").status, "available")
+
+    # Başlamamış sefer tamamlanamaz ve araç bataryasına dokunulmaz
+    def test_complete_planned_trip_rejected(self):
+        service, vehicles = integrated_service()
+        plan_trip(service)
+        with self.assertRaises(InvalidTripStatusError):
+            service.complete_trip_with_vehicle("T-1")
+        self.assertEqual(vehicles.get_vehicle("VH-1").battery_level, 80.0)
+
+    # Aktif seferi iptal etmek aracı tekrar müsait yapar
+    def test_cancel_active_trip_releases_vehicle(self):
+        service, vehicles = integrated_service()
+        plan_trip(service)
+        service.start_trip_with_vehicle("T-1")
+        service.cancel_trip_with_vehicle("T-1")
+        self.assertEqual((service.get_trip("T-1").status, vehicles.get_vehicle("VH-1").status), (TripBase.STATUS_CANCELLED, "available"))
+        self.assertEqual(vehicles.status_changes, [("VH-1", "available")])
+
+    # Planlı seferi iptal etmek araç servisine hiç dokunmaz
+    def test_cancel_planned_trip_does_not_touch_vehicle(self):
+        service, vehicles = integrated_service()
+        plan_trip(service)
+        service.cancel_trip_with_vehicle("T-1")
+        self.assertEqual((service.get_trip("T-1").status, vehicles.status_changes), (TripBase.STATUS_CANCELLED, []))
+
+    # Biten seferi iptal etmeye çalışmak hata verir
+    def test_cancel_finished_trip_rejected(self):
+        service, _ = integrated_service()
+        plan_trip(service)
+        service.start_trip_with_vehicle("T-1")
+        service.complete_trip_with_vehicle("T-1")
+        with self.assertRaises(InvalidTripStatusError):
+            service.cancel_trip_with_vehicle("T-1")
+
+    # Araç servisi verilmeden entegre işlemler yapılamaz
+    def test_vehicle_service_is_required(self):
+        service = new_service()
+        create_via_service(service)
+        actions = (service.estimate_battery_percent, service.check_vehicle_ready, service.start_trip_with_vehicle)
+        for action in actions + (service.complete_trip_with_vehicle, service.cancel_trip_with_vehicle):
+            with self.subTest(action=action.__name__):
+                with self.assertRaises(TripError) as context:
+                    action("T-1")
+                self.assertIn("araç servisiyle", str(context.exception))
+
+
+# run_integrated_trip_step senaryo fonksiyonunu test eder
+class IntegratedScenarioTests(unittest.TestCase):
+    # Senaryoyu çalıştırır; sefer servisini ve yazdırılan metni döndürür
+    def run_scenario(self, vehicles, **kwargs):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            service = run_integrated_trip_step(vehicles, **kwargs)
+        return service, buffer.getvalue()
+
+    # main.py'deki araçlarla varsayılan senaryo: iki sefer tamamlanır, düşük bataryalı aracın seferi iptal edilir
+    def test_default_scenario(self):
+        vehicles = FakeVehicleService({"VH-001": (88.5, 85.0), "VH-002": (68.0, 65.0), "VH-003": (88.0, 15.0)})
+        service, output = self.run_scenario(vehicles)
+        statuses = [service.get_trip(trip_id).status for trip_id in ("T-001", "T-002", "T-003")]
+        self.assertEqual(statuses, ["completed", "completed", "cancelled"])
+        self.assertIn("insufficient_battery", output)
+        self.assertIn("Sefer raporu", output)
+        self.assertEqual(vehicles.get_vehicle("VH-003").status, "available")
+
+    # Dışarıdan verilen tek planla senaryo çalışır
+    def test_custom_plan(self):
+        vehicles = FakeVehicleService({"V-1": (100.0, 80.0)})
+        plan = {"type": "service", "fields": {**make_data(distance_km=50), "service_area": "Merkez"}}
+        service, output = self.run_scenario(vehicles, trip_plans=[plan])
+        self.assertEqual(service.get_trip("T-1").status, TripBase.STATUS_COMPLETED)
+        self.assertIn("Hizmet seferi", output)
+
+    # Boş plan listesi hata vermez ve rapor yazdırmaz
+    def test_empty_plan_list(self):
+        service, output = self.run_scenario(FakeVehicleService({}), trip_plans=[])
+        self.assertEqual(output, "")
+        self.assertEqual(service.generate_report("2026-01-01", "2026-12-31")["trip_count"], 0)
 
 
 if __name__ == "__main__":
