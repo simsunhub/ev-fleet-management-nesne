@@ -12,6 +12,7 @@ from app.modules.module_3.exceptions import InvalidServiceAreaError, DuplicateTr
 from app.modules.module_3.implementations import DeliveryTrip, PassengerTrip, ServiceTrip, TripService
 from app.modules.module_3.implementations import MAX_DELIVERIES, MAX_PASSENGERS, run_integrated_trip_step
 from app.modules.module_3.repository import TripRepository
+from app.modules.module_3.demo import run_trip_demo, DEMO_TRIPS
 
 
 # Kilometre başına 0.2 kWh tüketen basit test seferi
@@ -1355,6 +1356,51 @@ class IntegratedScenarioTests(unittest.TestCase):
         service, output = self.run_scenario(FakeVehicleService({}), trip_plans=[])
         self.assertEqual(output, "")
         self.assertEqual(service.generate_report("2026-01-01", "2026-12-31")["trip_count"], 0)
+
+
+# demo.py senaryosunu test eder
+class DemoTests(unittest.TestCase):
+    # Demoyu çalıştırır; sefer servisini ve yazdırılan metni döndürür
+    def run_demo(self):
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            service = run_trip_demo()
+        return service, buffer.getvalue()
+
+    # Demo hata vermeden biter ve bütün bölüm başlıklarını yazdırır
+    def test_demo_prints_all_sections(self):
+        _, output = self.run_demo()
+        for title in ("1. Sefer oluşturma", "2. Sefer yaşam döngüsü", "3. Hata yönetimi", "4. Batarya tüketimi", "5. Sorgular", "6. Sefer raporu"):
+            self.assertIn(title, output)
+
+    # Demo sonunda seferler beklenen durumlarda kalır
+    def test_demo_final_statuses(self):
+        service, _ = self.run_demo()
+        statuses = [service.get_trip(trip_id).status for trip_id in ("T-1", "T-2", "T-3", "T-4", "T-5")]
+        self.assertEqual(statuses, ["completed", "completed", "cancelled", "active", "planned"])
+
+    # Hata senaryoları program çökmeden yakalanır ve hata adları yazdırılır
+    def test_demo_handles_errors_without_crashing(self):
+        _, output = self.run_demo()
+        for name in ("InvalidTripStatusError", "InvalidDistanceError", "DuplicateTripError", "InvalidTripTypeError", "TripNotFoundError"):
+            self.assertIn(name, output)
+        self.assertNotIn("hata beklenirken işlem başarılı oldu", output)
+
+    # Sürücü toplamları demo çıktısında doğru yazdırılır
+    def test_demo_driver_totals(self):
+        _, output = self.run_demo()
+        self.assertIn("Ali Veli toplam km (tamamlanan): 100.0", output)
+        self.assertIn("Ali Veli toplam km (hepsi): 310.0", output)
+
+    # Demo verisindeki her kayıt geçerli bir sefer oluşturur
+    def test_demo_data_is_valid(self):
+        for trip_type, fields in DEMO_TRIPS:
+            with self.subTest(trip_id=fields["trip_id"]):
+                self.assertIsInstance(TripService.get_trip_class(trip_type).from_dict(fields), TripBase)
+
+    # Demo verisi üç sefer türünün hepsini kullanır
+    def test_demo_data_covers_all_types(self):
+        self.assertEqual({trip_type for trip_type, _ in DEMO_TRIPS}, set(TripService.available_types()))
 
 
 if __name__ == "__main__":
