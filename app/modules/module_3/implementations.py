@@ -148,9 +148,17 @@ class TripService:
             raise InvalidTripTypeError(f"Geçersiz sefer türü: {trip_type!r}. Geçerli türler: {', '.join(cls.available_types())}")
         return cls.TRIP_TYPES[key]
 
+    # Sefer nesnesinin tür adını döndürür (en özel kayıtlı sınıf seçilir); kayıtlı sınıf yoksa hata verir
+    @classmethod
+    def get_type_name(cls, trip):
+        matches = [(name, trip_class) for name, trip_class in cls.TRIP_TYPES.items() if isinstance(trip, trip_class)]
+        if not matches:
+            raise InvalidTripTypeError(f"Kayıtlı olmayan sefer sınıfı: {type(trip).__name__}")
+        return max(matches, key=lambda match: len(match[1].__mro__))[0]
+
     # Verilen türde yeni sefer oluşturur ve depoya ekler
     def create_trip(self, trip_type, **fields):
-        trip = self.get_trip_class(trip_type).from_dict(fields)
+        trip = self._build_trip({"type": trip_type, "fields": fields})
         self._repository.add(trip)
         return trip
 
@@ -228,11 +236,38 @@ class TripService:
         lines += [f"Toplam tüketim (iptal hariç): {report['total_consumption_kwh']} kWh"]
         return "\n".join(lines + [f"  - {summary}" for summary in report["summaries"]])
 
+    # Depodaki seferleri [{"type", "fields"}] planları olarak tarih sırasıyla dışa aktarır
+    def export_trips(self):
+        return [{"type": self.get_type_name(trip), "fields": trip.to_dict()} for trip in self._repository.list_all()]
+
+    # Planları depoya yükler; hepsi önce doğrulanır, biri eklenemezse eklenenler geri alınır (ya hepsi ya hiçbiri)
+    def import_trips(self, plans):
+        if not isinstance(plans, (list, tuple)):
+            raise TripError("Sefer planları bir liste olmalıdır")
+        trips = [self._build_trip(plan) for plan in plans]
+        added = []
+        try:
+            for trip in trips:
+                self._repository.add(trip)
+                added.append(trip)
+        except TripError:
+            for trip in added:
+                self._repository.remove(trip.trip_id)
+            raise
+        return trips
+
     # Seferi bulup verilen işlemi (start, complete, cancel) uygular
     def _run_action(self, trip_id, action):
         trip = self.get_trip(trip_id)
         getattr(trip, action)()
         return trip
+
+    # {"type", "fields"} biçimindeki planı doğrulayıp sefer nesnesine çevirir
+    @classmethod
+    def _build_trip(cls, plan):
+        if not isinstance(plan, dict) or "type" not in plan or "fields" not in plan:
+            raise TripError("Sefer planı 'type' ve 'fields' anahtarlarını içermelidir")
+        return cls.get_trip_class(plan["type"]).from_dict(plan["fields"])
 
     # Araç servisini döndürür; servis verilmemişse hata verir
     def _require_vehicle_service(self):

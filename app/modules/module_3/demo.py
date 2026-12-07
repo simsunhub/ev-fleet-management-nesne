@@ -83,6 +83,19 @@ def _demo_report(service):
     print(TripService.format_report(service.generate_report("2026-12-01", "2026-12-31")))
 
 
+# Seferleri dışa aktarıp yeni bir servise yükler; hatalı yüklemenin hiçbir kayıt bırakmadığını gösterir
+def _demo_export(service):
+    _section("7. Dışa ve içe aktarma")
+    plans = service.export_trips()
+    restored = TripService(TripRepository())
+    restored.import_trips(plans)
+    print(f"  Dışa aktarılan: {len(plans)} sefer | yeni servise yüklenen: {len(restored.export_trips())} sefer")
+    print("  Yüklenen veri dışa aktarılanla aynı mı:", restored.export_trips() == plans)
+    extra = {"type": "delivery", "fields": {**DEMO_TRIPS[0][1], "trip_id": "T-10"}}
+    _attempt("Yeni ve zaten kayıtlı seferi birlikte yükleme", lambda: restored.import_trips([extra, plans[0]]))
+    print("  Hatalı yüklemeden sonra sefer sayısı:", len(restored.export_trips()))
+
+
 # Modül 3'ün (sefer yönetimi) bağımsız demo senaryosunu çalıştırır; yalnızca bu modülü kullanır
 def run_trip_demo():
     repository = TripRepository()
@@ -94,6 +107,7 @@ def run_trip_demo():
     _demo_consumption(service)
     _demo_queries(service, repository)
     _demo_report(service)
+    _demo_export(service)
     return service
 
 

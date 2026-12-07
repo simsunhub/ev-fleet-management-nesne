@@ -1,4 +1,5 @@
 import io
+import json
 import unittest
 from contextlib import redirect_stdout
 from datetime import date, datetime
@@ -1358,6 +1359,157 @@ class IntegratedScenarioTests(unittest.TestCase):
         self.assertEqual(service.generate_report("2026-01-01", "2026-12-31")["trip_count"], 0)
 
 
+# Teslimat seferi için {"type", "fields"} planı üretir; istenen alanlar değiştirilebilir
+def delivery_plan(**overrides):
+    return {"type": "delivery", "fields": delivery_data(**overrides)}
+
+
+# Gece teslimatını da ayrı bir tür olarak kaydeden, testte yazılan servis
+class NightService(TripService):
+    TRIP_TYPES = {**TripService.TRIP_TYPES, "night": NightDelivery}
+
+
+# Seferlerin dışa aktarılmasını ve geri yüklenmesini (export_trips, import_trips) test eder
+class TripExportImportTests(unittest.TestCase):
+    # get_type_name her kayıtlı sefer sınıfı için tür adını döndürür
+    def test_get_type_name_for_each_type(self):
+        for trip_type in ("delivery", "passenger", "service"):
+            with self.subTest(trip_type=trip_type):
+                trip = create_via_service(new_service(), trip_type)
+                self.assertEqual(TripService.get_type_name(trip), trip_type)
+
+    # Kayıtlı bir türden türeyen sınıf üst sınıfın tür adını alır
+    def test_get_type_name_for_subclass(self):
+        self.assertEqual(TripService.get_type_name(NightDelivery(**delivery_data())), "delivery")
+
+    # Alt sınıf ayrı tür olarak kayıtlıysa en özel ad seçilir ve dışa/içe aktarmada korunur
+    def test_registered_subclass_keeps_its_own_type(self):
+        service = NightService(TripRepository())
+        service.create_trip("night", **delivery_data())
+        plans = service.export_trips()
+        self.assertEqual(plans[0]["type"], "night")
+        self.assertEqual(NightService.get_type_name(DeliveryTrip(**delivery_data())), "delivery")
+        restored = NightService(TripRepository())
+        self.assertIsInstance(restored.import_trips(plans)[0], NightDelivery)
+        self.assertEqual(restored.calculate_consumption("T-1"), 37.8)
+
+    # Kayıtlı olmayan sefer sınıfı InvalidTripTypeError verir
+    def test_get_type_name_unregistered_class(self):
+        with self.assertRaises(InvalidTripTypeError):
+            TripService.get_type_name(make_trip())
+
+    # Boş depo boş liste olarak dışa aktarılır
+    def test_export_empty_repository(self):
+        self.assertEqual(new_service().export_trips(), [])
+
+    # Dışa aktarma tür adını ve sefer sözlüğünü tarih sırasıyla verir
+    def test_export_contains_type_and_fields_sorted_by_date(self):
+        service = new_service()
+        create_via_service(service, "passenger", trip_id="T-2", trip_date="2026-12-05")
+        create_via_service(service, "delivery", trip_id="T-1", trip_date="2026-12-01")
+        plans = service.export_trips()
+        self.assertEqual([(plan["type"], plan["fields"]["trip_id"]) for plan in plans], [("delivery", "T-1"), ("passenger", "T-2")])
+        self.assertEqual((plans[0]["fields"]["delivery_count"], plans[0]["fields"]["status"]), (5, "planned"))
+
+    # Dışa aktarılan veri sefer nesnesinden bağımsız bir kopyadır
+    def test_export_is_a_copy(self):
+        service = new_service()
+        create_via_service(service)
+        service.export_trips()[0]["fields"]["distance_km"] = 999
+        self.assertEqual(service.get_trip("T-1").distance_km, 100.0)
+
+    # Dışa aktarılıp yeni servise yüklenen seferler türleri ve durumlarıyla geri gelir
+    def test_round_trip_keeps_everything(self):
+        service = new_service()
+        create_via_service(service, "delivery", trip_id="T-1")
+        create_via_service(service, "passenger", trip_id="T-2", trip_date="2026-12-02")
+        create_via_service(service, "service", trip_id="T-3", trip_date="2026-12-03")
+        service.simulate_trip("T-1")
+        service.start_trip("T-2")
+        created = new_service().import_trips(service.export_trips())
+        self.assertEqual([type(trip) for trip in created], [DeliveryTrip, PassengerTrip, ServiceTrip])
+        self.assertEqual([trip.status for trip in created], ["completed", "active", "planned"])
+
+    # Yüklenen servisin dışa aktarımı kaynağıyla aynıdır
+    def test_restored_service_exports_same_data(self):
+        service = new_service()
+        create_via_service(service, "passenger")
+        restored = new_service()
+        restored.import_trips(service.export_trips())
+        self.assertEqual(restored.export_trips(), service.export_trips())
+
+    # Dışa aktarılan veri JSON metnine çevrilip geri yüklenebilir
+    def test_export_survives_json_round_trip(self):
+        service = new_service()
+        create_via_service(service, "service")
+        restored = new_service()
+        restored.import_trips(json.loads(json.dumps(service.export_trips(), ensure_ascii=False)))
+        self.assertEqual(restored.export_trips(), service.export_trips())
+
+    # Yüklenen bitmiş sefer bitmiş kalır ve yeniden başlatılamaz
+    def test_imported_finished_trip_stays_finished(self):
+        trip = new_service().import_trips([delivery_plan(status="cancelled")])[0]
+        self.assertTrue(trip.is_finished())
+        with self.assertRaises(InvalidTripStatusError):
+            trip.start()
+
+    # import_trips oluşturulan seferleri döndürür ve depoya ekler
+    def test_import_adds_trips_and_returns_them(self):
+        service = new_service()
+        created = service.import_trips([delivery_plan()])
+        self.assertEqual([trip.trip_id for trip in created], ["T-1"])
+        self.assertIs(service.get_trip("T-1"), created[0])
+
+    # Boş liste yüklemek hiçbir şeyi değiştirmez
+    def test_import_empty_list(self):
+        service = new_service()
+        self.assertEqual(service.import_trips([]), [])
+        self.assertEqual(service.export_trips(), [])
+
+    # Liste olmayan veri reddedilir
+    def test_import_rejects_non_list(self):
+        for bad in (None, "T-1", {"type": "delivery"}, 5):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    new_service().import_trips(bad)
+
+    # 'type' veya 'fields' eksik ya da sözlük olmayan plan reddedilir
+    def test_import_rejects_malformed_plan(self):
+        for bad in (None, "plan", {}, {"type": "delivery"}, {"fields": delivery_data()}):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    new_service().import_trips([bad])
+
+    # Bilinmeyen tür InvalidTripTypeError, türe özgü alanın eksikliği TripError verir
+    def test_import_rejects_unknown_type_and_missing_field(self):
+        with self.assertRaises(InvalidTripTypeError):
+            new_service().import_trips([{"type": "night", "fields": delivery_data()}])
+        with self.assertRaises(TripError):
+            new_service().import_trips([{"type": "delivery", "fields": make_data()}])
+
+    # Planlardan biri geçersizse hiçbir sefer eklenmez
+    def test_invalid_plan_adds_nothing(self):
+        service = new_service()
+        with self.assertRaises(InvalidDistanceError):
+            service.import_trips([delivery_plan(), delivery_plan(trip_id="T-2", distance_km=-5)])
+        self.assertEqual(service.export_trips(), [])
+
+    # Depoda zaten kayıtlı sefer varsa daha önce eklenenler geri alınır, eskisi korunur
+    def test_duplicate_in_repository_rolls_back(self):
+        service = new_service()
+        create_via_service(service, trip_id="T-1")
+        with self.assertRaises(DuplicateTripError):
+            service.import_trips([delivery_plan(trip_id="T-2"), delivery_plan(trip_id="T-1")])
+        self.assertEqual([plan["fields"]["trip_id"] for plan in service.export_trips()], ["T-1"])
+
+    # Aynı yüklemede iki kez geçen sefer numarası tüm yüklemeyi geri alır
+    def test_duplicate_inside_batch_rolls_back(self):
+        service = new_service()
+        with self.assertRaises(DuplicateTripError):
+            service.import_trips([delivery_plan(), delivery_plan()])
+        self.assertEqual(service.export_trips(), [])
+
+
 # demo.py senaryosunu test eder
 class DemoTests(unittest.TestCase):
     # Demoyu çalıştırır; sefer servisini ve yazdırılan metni döndürür
@@ -1391,6 +1543,13 @@ class DemoTests(unittest.TestCase):
         _, output = self.run_demo()
         self.assertIn("Ali Veli toplam km (tamamlanan): 100.0", output)
         self.assertIn("Ali Veli toplam km (hepsi): 310.0", output)
+
+    # Demo dışa/içe aktarmanın aynı veriyi geri getirdiğini ve hatalı yüklemenin kayıt bırakmadığını gösterir
+    def test_demo_export_section(self):
+        _, output = self.run_demo()
+        self.assertIn("7. Dışa ve içe aktarma", output)
+        self.assertIn("Yüklenen veri dışa aktarılanla aynı mı: True", output)
+        self.assertIn("Hatalı yüklemeden sonra sefer sayısı: 5", output)
 
     # Demo verisindeki her kayıt geçerli bir sefer oluşturur
     def test_demo_data_is_valid(self):
