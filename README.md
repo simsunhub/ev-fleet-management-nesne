@@ -36,7 +36,7 @@ python3 main.py
 ```bash
 python3 -m app.modules.module_1.demo
 ```
-- **Modül 3 (Sefer Yönetim Modülü — Gürkan ekledikten sonra):**
+- **Modül 3 (Sefer Yönetim Modülü):**
 ```bash
 python3 -m app.modules.module_3.demo
 ```
@@ -65,10 +65,10 @@ python3 -m unittest tests/test_module_1.py -v
 - `main.py`: 1. adım (araç kaydı), 2. adım (sefer öncesi uygunluk ve batarya kontrolü) ve genel entegrasyon iskeleti
 
 ### Gürkan Yılmaz (`Grkn270`) — Modül 3 (`trip`)
-*(Gürkan Modül 3'ü tamamladığında kendi dosya ve sınıf listesini buraya ekleyecektir:)*
-- `app/modules/module_3/base.py`: `TripBase`
-- `app/modules/module_3/implementations.py`: `DeliveryTrip`, `PassengerTrip`, `ServiceTrip`, `TripService`, `run_integrated_trip_step`
-- `app/modules/module_3/repository.py`: `TripRepository`
-- `app/modules/module_3/demo.py`: Modül 3 tekil demo senaryosu
-- `tests/test_module_3.py`: Modül 3 birim testleri
-- `main.py`: 3. adım (`trip -> vehicle` entegrasyonu)
+- app/modules/module_3/exceptions.py: TripError, InvalidTripStatusError, InvalidDistanceError, InvalidDriverError, InvalidTripDateError, InvalidIdentifierError, InvalidCountError, InvalidServiceAreaError, InvalidTripTypeError, VehicleNotReadyError, TripNotFoundError, DuplicateTripError
+- app/modules/module_3/base.py: TripBase (ABC, 2 soyut metot, @property/setter doğrulamaları, durum geçiş kuralları, @classmethod ve @staticmethod yardımcıları)
+- app/modules/module_3/implementations.py: DeliveryTrip, PassengerTrip, ServiceTrip alt sınıfları ve TripService (iş kuralları, rapor, sefer dışa/içe aktarma, Modül 1 entegrasyon metotları), run_integrated_trip_step
+- app/modules/module_3/repository.py: TripRepository (ekleme, silme, ID/araç/sürücü/durum/tarih arama ve filtreleri)
+- app/modules/module_3/demo.py: run_trip_demo (Modül 3 tekil demo senaryosu, 7 bölüm)
+- tests/test_module_3.py: 194 birim ve entegrasyon testi (soyut sınıf, durum geçişleri, çok biçimlilik, repository, servis, Modül 1 entegrasyonu, demo, dışa/içe aktarma)
+- main.py: 3. adım (trip -> vehicle entegrasyonu)
