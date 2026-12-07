@@ -114,7 +114,7 @@ class ServiceTrip(TripBase):
 
     # Seferin verilen bölgeye hizmet verip vermediğini büyük/küçük harf gözetmeden söyler
     def serves_area(self, area):
-        return isinstance(area, str) and self._service_area.casefold() == area.strip().casefold()
+        return isinstance(area, str) and self.normalize_text(self._service_area) == self.normalize_text(area)
 
     # Hizmet bölgesi adının en az 2 karakterli bir metin olduğunu doğrular
     @staticmethod

@@ -11,7 +11,7 @@ def _order(trip):
 def _driver_key(name):
     if not isinstance(name, str) or not name.strip():
         raise InvalidDriverError("Sürücü adı boş olmayan bir metin olmalıdır")
-    return name.strip().casefold()
+    return TripBase.normalize_text(name)
 
 
 # Sefer kayıtlarını bellekte sözlük olarak tutan ve filtreleyen depo

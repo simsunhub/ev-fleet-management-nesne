@@ -240,3 +240,10 @@ class TripBase(ABC):
         if not 1 <= value <= maximum:
             raise InvalidCountError(f"{field_name} 1 ile {maximum} arasında olmalıdır")
         return value
+
+    # Metni karşılaştırma için sadeleştirir: boşlukları atar, büyük/küçük harf ve Türkçe i, ı, İ, I farkını yok sayar
+    @staticmethod
+    def normalize_text(value):
+        if not isinstance(value, str):
+            raise TripError("Karşılaştırılacak değer metin olmalıdır")
+        return value.strip().replace("ı", "i").replace("İ", "i").replace("I", "i").casefold()

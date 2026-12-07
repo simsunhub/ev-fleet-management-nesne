@@ -1403,5 +1403,51 @@ class DemoTests(unittest.TestCase):
         self.assertEqual({trip_type for trip_type, _ in DEMO_TRIPS}, set(TripService.available_types()))
 
 
+# Türkçe harflerde (i, ı, İ, I) büyük/küçük harf farkını yok sayan metin karşılaştırmasını test eder
+class TurkishTextMatchingTests(unittest.TestCase):
+    # normalize_text i, ı, İ, I ve büyük/küçük harf farklarını aynı sonuca indirger
+    def test_normalize_text_folds_turkish_letters(self):
+        for group in (("Yıldız", "YILDIZ", "yildiz", "  YıLDİZ "), ("İbrahim", "IBRAHIM", "ibrahim", "ıbrahim"), ("Çorum", "ÇORUM", "çorum")):
+            with self.subTest(group=group):
+                self.assertEqual(len({TripBase.normalize_text(text) for text in group}), 1)
+
+    # Farklı metinler ve aksanlı harfler birbirine karışmaz
+    def test_normalize_text_keeps_different_texts_apart(self):
+        self.assertNotEqual(TripBase.normalize_text("Ali Veli"), TripBase.normalize_text("Ali"))
+        self.assertNotEqual(TripBase.normalize_text("Çorum"), TripBase.normalize_text("Corum"))
+        self.assertNotEqual(TripBase.normalize_text("Gürkan"), TripBase.normalize_text("Gurkan"))
+
+    # Metin olmayan değer reddedilir
+    def test_normalize_text_rejects_non_text(self):
+        for bad in (None, 5, ["a"]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(TripError):
+                    TripBase.normalize_text(bad)
+
+    # Sürücü araması Türkçe büyük harfli yazımı da bulur, aksanı farklı yazımı bulmaz
+    def test_find_by_driver_with_turkish_letters(self):
+        repository = TripRepository()
+        repository.add(make_trip(driver_name="Gürkan Yılmaz"))
+        for name in ("GÜRKAN YILMAZ", "gürkan yilmaz", "Gürkan Yılmaz"):
+            with self.subTest(name=name):
+                self.assertEqual(ids_of(repository.find_by_driver(name)), ["T-1"])
+        self.assertEqual(repository.find_by_driver("Gurkan Yilmaz"), [])
+
+    # Servis üzerinden sürücü toplamı Türkçe büyük harfli yazımla da hesaplanır
+    def test_total_distance_with_turkish_driver_name(self):
+        service = new_service()
+        create_via_service(service, driver_name="Gürkan Yılmaz")
+        service.simulate_trip("T-1")
+        self.assertEqual(service.total_distance_by_driver("GÜRKAN YILMAZ"), 100.0)
+
+    # Hizmet bölgesi eşleşmesi Türkçe büyük harfli yazımı da kabul eder
+    def test_serves_area_with_turkish_letters(self):
+        trip = ServiceTrip(**service_data(service_area="Iğdır"))
+        for area in ("IĞDIR", "ığdır", "iğdir", " Iğdır "):
+            with self.subTest(area=area):
+                self.assertTrue(trip.serves_area(area))
+        self.assertFalse(trip.serves_area("Igdir"))
+
+
 if __name__ == "__main__":
     unittest.main()
