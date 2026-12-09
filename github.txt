@@ -1,0 +1,6 @@
+Ekip Numarası ve Adı: 22 - Nesne
+GitHub Repo Bağlantısı: https://github.com/simsunhub/ev-fleet-management-nesne
+
+Ekip Üyeleri:
+Syimyk Suiunbekov - simsunhub
+Gürkan Yılmaz - Grkn270

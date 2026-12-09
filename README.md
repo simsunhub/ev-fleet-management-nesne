@@ -22,8 +22,8 @@
 
 ### 1. Projeyi İndirme
 ```bash
-git clone <REPO_URL>
-cd ev_fleet_project
+git clone https://github.com/simsunhub/ev-fleet-management-nesne.git
+cd ev-fleet-management-nesne
 ```
 
 ### 2. Entegrasyon Senaryosunu Çalıştırma (`main.py`)
